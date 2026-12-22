@@ -11,6 +11,7 @@ import {
 } from './extension-installer.ts';
 import { runMcpStdioBridge } from './mcp.ts';
 import { createBridgeServer, generateSessionToken } from './server.ts';
+import { createSkillsManager, getClaudiaSkillsDir } from './skills.ts';
 import { ClaudToMachineApp } from './tui.tsx';
 import {
   APP_NAME,
@@ -28,11 +29,13 @@ Puente local entre Chrome y tu terminal para ejecutar comandos de Claude.
 
 Uso:
   claudia [opciones]
+  claudia skills [list|install|remove|enable|disable|prompt|init|dir]
   claudia install-extension [--dir <ruta>] [--open] [--no-copy]
   claudia mcp [--port <puerto>] [--token <secreto>]
 
 Comandos:
   (por defecto)          Inicia el servidor local y la interfaz interactiva (React Ink)
+  skills                 Instala y gestiona skills locales (etiqueta <skills> en el prompt inicial)
   install-extension      Extrae/actualiza la extensión de Chrome y muestra la guía paso a paso
   mcp                    Inicia el puente MCP por stdio para conectar otras IAs (Cursor, Claude, OpenCode...)
 
@@ -41,7 +44,7 @@ Opciones del servidor:
   -t, --token <secreto>  Token de sesión fijo (por defecto se genera uno aleatorio)
   -c, --cwd <ruta>       Directorio inicial de ejecución (por defecto: directorio actual)
   -a, --auto             Ejecutar comandos automáticamente sin confirmación manual
-  -m, --mode <panel>     Panel inicial de la TUI: remote | config | logs | mcp | agent | install (por defecto: remote)
+  -m, --mode <panel>     Panel inicial de la TUI: remote | config | skills | logs | mcp | agent | install (por defecto: remote)
       --strict-token     Desactivar auto-vinculación y exigir copiar el token a mano
       --headless         Ejecutar sin interfaz React Ink (ideal para scripts/pruebas)
       --timeout <ms>     Tiempo máximo por comando en ms (por defecto: ${DEFAULT_TIMEOUT_MS})
@@ -175,12 +178,13 @@ function parseArgs(argv: string[]): ServerConfig {
         if (
           raw !== 'remote' &&
           raw !== 'config' &&
+          raw !== 'skills' &&
           raw !== 'install' &&
           raw !== 'logs' &&
           raw !== 'mcp' &&
           raw !== 'agent'
         ) {
-          console.error('Error: --mode debe ser uno de: remote, config, logs, mcp, agent, install.');
+          console.error('Error: --mode debe ser uno de: remote, config, skills, logs, mcp, agent, install.');
           process.exit(2);
         }
         initialMode = raw;
@@ -271,8 +275,179 @@ automáticamente la sesión local activa.
   await runMcpStdioBridge({ port, token });
 }
 
+function printSkillsHelp(): void {
+  console.log(`${APP_NAME} v${APP_VERSION} — Gestión de Skills locales (<skills> en el prompt inicial)
+
+Uso:
+  claudia skills list
+  claudia skills install <ruta|owner/repo|url> [--project] [--skill <nombre>]
+  claudia skills remove <nombre>
+  claudia skills enable <nombre>
+  claudia skills disable <nombre>
+  claudia skills prompt <on|off>
+  claudia skills init <nombre> [--project]
+  claudia skills dir
+
+Ejemplos:
+  claudia skills install ./mi-skill
+  claudia skills install owner/repo
+  claudia skills install owner/repo --skill nombre-skill
+  claudia skills install https://github.com/owner/repo/tree/main/skills/mi-skill
+  claudia skills install https://raw.githubusercontent.com/.../SKILL.md
+  claudia skills install /ruta/local/skill --project
+`);
+}
+
+async function runSkillsCommand(argv: string[]): Promise<void> {
+  const sub = (argv[0] ?? 'list').toLowerCase();
+  if (sub === '-h' || sub === '--help' || sub === 'help') {
+    printSkillsHelp();
+    process.exit(0);
+  }
+
+  const manager = createSkillsManager(process.cwd());
+
+  if (sub === 'dir') {
+    console.log(getClaudiaSkillsDir());
+    return;
+  }
+
+  if (sub === 'list' || sub === 'ls') {
+    const snap = manager.getSnapshot();
+    console.log(
+      `Skills (${snap.enabledCount}/${snap.skills.length} activas) · <skills> en prompt: ${snap.injectInPrompt ? 'ON' : 'OFF'}`,
+    );
+    console.log(`Carpeta global: ${snap.skillsDir}`);
+    if (snap.skills.length === 0) {
+      console.log('\nNo hay skills instaladas todavía.');
+      console.log('Instala una con: claudia skills install <ruta|owner/repo|url>');
+      return;
+    }
+    console.log('');
+    for (const sk of snap.skills) {
+      const mark = sk.enabled ? '[x]' : '[ ]';
+      console.log(`  ${mark} ${sk.name} [${sk.scope}]`);
+      console.log(`      ${sk.description}`);
+      console.log(`      ${sk.filePath}`);
+    }
+    return;
+  }
+
+  if (sub === 'install' || sub === 'add') {
+    const rest = argv.slice(1);
+    let scope: 'claudia' | 'project' = 'claudia';
+    let skillFilter: string | undefined;
+    const sourceParts: string[] = [];
+
+    for (let i = 0; i < rest.length; i += 1) {
+      const a = rest[i]!;
+      if (a === '-h' || a === '--help') {
+        printSkillsHelp();
+        process.exit(0);
+      } else if (a === '--project' || a === '-p') {
+        scope = 'project';
+      } else if (a === '--global' || a === '-g') {
+        scope = 'claudia';
+      } else if (a === '--skill' || a === '-s') {
+        skillFilter = rest[++i];
+      } else {
+        sourceParts.push(a);
+      }
+    }
+
+    const source = sourceParts.join(' ').trim();
+    if (!source) {
+      console.error('Error: indica una ruta local, repo GitHub (owner/repo) o URL a SKILL.md.');
+      printSkillsHelp();
+      process.exit(2);
+    }
+
+    const res = await manager.install(source, { scope, skillFilter });
+    if (!res.ok) {
+      console.error(`Error: ${res.error || 'No se pudo instalar la skill.'}`);
+      process.exit(1);
+    }
+    console.log(`[OK] ${res.installed.length} skill(s) instalada(s) en ${res.targetDir}:`);
+    for (const sk of res.installed) {
+      console.log(`  - ${sk.name} -> ${sk.filePath}`);
+    }
+    return;
+  }
+
+  if (sub === 'remove' || sub === 'rm' || sub === 'uninstall' || sub === 'delete') {
+    const name = argv.slice(1).join(' ').trim();
+    if (!name) {
+      console.error('Error: indica el nombre de la skill a eliminar.');
+      process.exit(2);
+    }
+    const res = manager.remove(name);
+    if (!res.ok) {
+      console.error(`Error: ${res.error}`);
+      process.exit(1);
+    }
+    console.log(`[OK] Skill eliminada: ${res.removed?.name}`);
+    return;
+  }
+
+  if (sub === 'enable' || sub === 'disable') {
+    const name = argv.slice(1).join(' ').trim();
+    if (!name) {
+      console.error(`Error: indica el nombre de la skill para ${sub}.`);
+      process.exit(2);
+    }
+    const res = manager.setSkillEnabled(name, sub === 'enable');
+    if (!res.ok) {
+      console.error(`Error: ${res.error}`);
+      process.exit(1);
+    }
+    console.log(`[OK] ${res.skill?.name}: ${sub === 'enable' ? 'activada' : 'desactivada'}`);
+    return;
+  }
+
+  if (sub === 'prompt') {
+    const val = (argv[1] || '').toLowerCase();
+    if (val !== 'on' && val !== 'off') {
+      console.error('Uso: claudia skills prompt <on|off>');
+      process.exit(2);
+    }
+    const snap = manager.setInjectInPrompt(val === 'on');
+    console.log(`[OK] Etiqueta <skills> en el prompt inicial: ${snap.injectInPrompt ? 'ON' : 'OFF'}`);
+    return;
+  }
+
+  if (sub === 'init' || sub === 'new') {
+    const rest = argv.slice(1);
+    let scope: 'claudia' | 'project' = 'claudia';
+    const nameParts: string[] = [];
+    for (const a of rest) {
+      if (a === '--project' || a === '-p') scope = 'project';
+      else nameParts.push(a);
+    }
+    const name = nameParts.join('-').trim();
+    if (!name) {
+      console.error('Uso: claudia skills init <nombre> [--project]');
+      process.exit(2);
+    }
+    const res = manager.initSkill(name, { scope });
+    if (!res.ok) {
+      console.error(`Error: ${res.error}`);
+      process.exit(1);
+    }
+    console.log(`[OK] Skill creada: ${res.installed[0]?.filePath}`);
+    return;
+  }
+
+  console.error(`Subcomando desconocido para skills: ${sub}`);
+  printSkillsHelp();
+  process.exit(2);
+}
+
 async function main(): Promise<void> {
   const rawArgs = process.argv.slice(2);
+  if (rawArgs[0] === 'skills' || rawArgs[0] === 'skill') {
+    await runSkillsCommand(rawArgs.slice(1));
+    process.exit(0);
+  }
   if (rawArgs[0] === 'install-extension' || rawArgs[0] === 'extension') {
     await runInstallExtensionCommand(rawArgs.slice(1));
     process.exit(0);

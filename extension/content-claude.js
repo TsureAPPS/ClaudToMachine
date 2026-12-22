@@ -719,6 +719,48 @@
         });
         delIdx += 1;
       }
+
+      // Bloques de lectura de skills locales: [CTM:SKILL] nombre [/CTM:SKILL]
+      const skillRegex = /\[CTM:SKILL([^\]]*)\]([\s\S]*?)(?:\[\/CTM:SKILL\]|$)/gi;
+      let skillMatch;
+      let skillIdx = 0;
+      while ((skillMatch = skillRegex.exec(fullProseText)) !== null) {
+        const rawInner = (skillMatch[2] || '').trim();
+        const hasClosing = /\[\/CTM:SKILL\]$/i.test(skillMatch[0]);
+        if (!rawInner && !isStreaming) continue;
+
+        const skillName = rawInner
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean)[0]
+          ?.replace(/^skill\s*:\s*/i, '')
+          .replace(/^[-*]\s*/, '')
+          .replace(/^`|`$/g, '')
+          .trim() || '';
+        if (!skillName && !isStreaming) continue;
+
+        blocks.push({
+          id: `${turnKey}:skill:${skillIdx}`,
+          blockType: 'skill',
+          turnKey,
+          turnIndex,
+          isLastMessage,
+          isStreaming: isStreaming || !hasClosing,
+          isProtocol: true,
+          requiresConfirmByTag: false,
+          reason: skillName ? `Cargar skill: ${skillName}` : 'Cargando skill local',
+          language: 'skill',
+          osFamily: 'other',
+          isShell: false,
+          highlight: null,
+          command: skillName || '...',
+          lineCount: 1,
+          sanitized: false,
+          hadNbsp: false,
+          hadZeroWidth: false,
+        });
+        skillIdx += 1;
+      }
     });
 
     // En modo "all", mostramos los más recientes primero
@@ -726,16 +768,649 @@
       blocks.reverse();
     }
 
+    const currentModelInfo = readCurrentModelFromDom();
+
     return {
       ok: true,
       convId,
       convTitle,
+      currentModel: currentModelInfo.label || null,
+      currentEffort: currentModelInfo.effort || null,
       totalMessages: assistantNodes.length,
       humanMessageCount,
       streaming: anyStreaming,
       blocks,
       messages,
     };
+  }
+
+  // =========================================================================
+  // Selector de modelo y esfuerzo de Claude Web (/model)
+  // =========================================================================
+
+  let modelMenuBusy = false;
+
+  function sleepMs(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+
+  function findModelSelectorButton() {
+    return (
+      document.querySelector('button[data-testid="model-selector-dropdown"]') ||
+      document.querySelector('button[data-cds="ModelSelector"]') ||
+      document.querySelector('button[data-chorus-callout="model-selector"]') ||
+      null
+    );
+  }
+
+  function readCurrentModelFromDom() {
+    const btn = findModelSelectorButton();
+    if (!btn) {
+      return { found: false, label: '', name: '', effort: '' };
+    }
+    const nameEl = btn.querySelector('span.truncate');
+    const effortEl = btn.querySelector('span.text-secondary');
+    const name = (nameEl?.textContent || '').replace(/\s+/g, ' ').trim();
+    const effort = (effortEl?.textContent || '').replace(/\s+/g, ' ').trim();
+
+    const aria = (btn.getAttribute('aria-label') || '')
+      .replace(/^(?:Modelo|Model)\s*:\s*/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const rawText = (btn.textContent || '').replace(/\s+/g, ' ').trim();
+    const label = aria || [name, effort].filter(Boolean).join(' ') || rawText;
+
+    return {
+      found: true,
+      label,
+      name: name || label,
+      effort,
+    };
+  }
+
+  function dispatchBaseUiPointerClick(el) {
+    if (!el) return;
+    try {
+      el.scrollIntoView({ block: 'nearest' });
+    } catch {
+      // Ignorar
+    }
+    const rect =
+      typeof el.getBoundingClientRect === 'function'
+        ? el.getBoundingClientRect()
+        : { left: 0, top: 0, width: 10, height: 10 };
+    const clientX = Math.round(rect.left + rect.width / 2);
+    const clientY = Math.round(rect.top + rect.height / 2);
+    const ptrOpts = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      pointerType: 'mouse',
+      isPrimary: true,
+      button: 0,
+      buttons: 1,
+      clientX,
+      clientY,
+    };
+    const mouseOpts = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      button: 0,
+      buttons: 1,
+      clientX,
+      clientY,
+    };
+    try {
+      el.dispatchEvent(new PointerEvent('pointerover', ptrOpts));
+      el.dispatchEvent(new PointerEvent('pointerenter', { ...ptrOpts, bubbles: false }));
+      el.dispatchEvent(new PointerEvent('pointermove', ptrOpts));
+      el.dispatchEvent(new PointerEvent('pointerdown', ptrOpts));
+    } catch {
+      // Fallback MouseEvent
+    }
+    try {
+      el.dispatchEvent(new MouseEvent('mouseover', mouseOpts));
+      el.dispatchEvent(new MouseEvent('mousedown', mouseOpts));
+    } catch {
+      // Ignorar
+    }
+    try {
+      el.dispatchEvent(new PointerEvent('pointerup', { ...ptrOpts, buttons: 0 }));
+      el.dispatchEvent(new MouseEvent('mouseup', { ...mouseOpts, buttons: 0 }));
+    } catch {
+      // Ignorar
+    }
+    try {
+      el.click();
+    } catch {
+      // Ignorar
+    }
+  }
+
+  function dispatchBaseUiHover(el) {
+    if (!el) return;
+    const rect =
+      typeof el.getBoundingClientRect === 'function'
+        ? el.getBoundingClientRect()
+        : { left: 0, top: 0, width: 10, height: 10 };
+    const clientX = Math.round(rect.left + rect.width / 2);
+    const clientY = Math.round(rect.top + rect.height / 2);
+    const ptrOpts = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      pointerType: 'mouse',
+      isPrimary: true,
+      clientX,
+      clientY,
+    };
+    const mouseOpts = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      clientX,
+      clientY,
+    };
+    try {
+      el.dispatchEvent(new PointerEvent('pointerover', ptrOpts));
+      el.dispatchEvent(new PointerEvent('pointerenter', { ...ptrOpts, bubbles: false }));
+      el.dispatchEvent(new MouseEvent('mouseover', mouseOpts));
+      el.dispatchEvent(new MouseEvent('mouseenter', { ...mouseOpts, bubbles: false }));
+      el.dispatchEvent(new PointerEvent('pointermove', ptrOpts));
+      el.dispatchEvent(new MouseEvent('mousemove', mouseOpts));
+    } catch {
+      // Ignorar
+    }
+  }
+
+  function getOpenMenuScrollers() {
+    return Array.from(document.querySelectorAll('[data-cds-sheet-scroll], .cds-menu-scroller')).filter(
+      (el) => el && el.isConnected,
+    );
+  }
+
+  async function waitForCondition(predicate, timeoutMs = 1200, stepMs = 45) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const val = predicate();
+      if (val) return val;
+      await sleepMs(stepMs);
+    }
+    return predicate();
+  }
+
+  async function openModelMainMenu(btn) {
+    const existing = getOpenMenuScrollers().find((el) =>
+      el.querySelector('[role="menuitemradio"][data-model-id], [role="menuitem"][aria-haspopup="menu"]'),
+    );
+    if (existing && btn.getAttribute('aria-expanded') === 'true') {
+      return existing;
+    }
+
+    dispatchBaseUiPointerClick(btn);
+    return await waitForCondition(() => {
+      const scrollers = getOpenMenuScrollers();
+      return (
+        scrollers.find((el) =>
+          el.querySelector('[role="menuitemradio"][data-model-id], [role="menuitem"][aria-haspopup="menu"]'),
+        ) || null
+      );
+    }, 1500);
+  }
+
+  async function closeModelMenus(btn) {
+    for (let i = 0; i < 3; i += 1) {
+      if (btn && btn.getAttribute('aria-expanded') !== 'true' && getOpenMenuScrollers().length === 0) {
+        return;
+      }
+      const target = document.activeElement || document.body || document;
+      try {
+        target.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Escape',
+            code: 'Escape',
+            keyCode: 27,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        target.dispatchEvent(
+          new KeyboardEvent('keyup', {
+            key: 'Escape',
+            code: 'Escape',
+            keyCode: 27,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      } catch {
+        // Ignorar
+      }
+      await sleepMs(75);
+    }
+    if (btn && btn.getAttribute('aria-expanded') === 'true') {
+      dispatchBaseUiPointerClick(btn);
+      await sleepMs(80);
+    }
+  }
+
+  function findSubmenuTriggerInMenu(mainMenu, pattern) {
+    if (!mainMenu) return null;
+    const triggers = Array.from(
+      mainMenu.querySelectorAll('[role="menuitem"][aria-haspopup="menu"]'),
+    );
+    return (
+      triggers.find((el) => {
+        const firstSpan = (el.firstElementChild?.textContent || '').replace(/\s+/g, ' ').trim();
+        const fullText = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        return pattern.test(firstSpan) || pattern.test(fullText);
+      }) || null
+    );
+  }
+
+  async function openSubmenuFromTrigger(mainMenu, triggerEl, contentSelector) {
+    if (!triggerEl) return null;
+    const beforeSet = new Set(getOpenMenuScrollers());
+
+    const findSub = () => {
+      const scrollers = getOpenMenuScrollers();
+      return (
+        scrollers.find(
+          (el) => el !== mainMenu && !beforeSet.has(el) && el.querySelector(contentSelector),
+        ) ||
+        scrollers.find((el) => el !== mainMenu && el.querySelector(contentSelector)) ||
+        null
+      );
+    };
+
+    // 1) Hover (Base UI submenu delay suele ser ~100ms)
+    dispatchBaseUiHover(triggerEl);
+    let subMenu = await waitForCondition(findSub, 350);
+
+    // 2) Click directo en el trigger del submenú
+    if (!subMenu) {
+      dispatchBaseUiPointerClick(triggerEl);
+      subMenu = await waitForCondition(findSub, 550);
+    }
+
+    // 3) Fallback por teclado (Base UI abre submenús con focus + ArrowRight/Enter)
+    if (!subMenu) {
+      try {
+        triggerEl.focus();
+        triggerEl.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'ArrowRight',
+            code: 'ArrowRight',
+            keyCode: 39,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      } catch {
+        // Ignorar
+      }
+      subMenu = await waitForCondition(findSub, 550);
+    }
+
+    return subMenu;
+  }
+
+  function extractModelsFromMenu(menuEl, inSubmenu) {
+    if (!menuEl) return { models: [], lockedCount: 0 };
+    const radioEls = Array.from(menuEl.querySelectorAll('[role="menuitemradio"][data-model-id]'));
+    const models = radioEls.map((el) => {
+      const id = (el.getAttribute('data-model-id') || '').trim();
+      const nameEl =
+        el.querySelector('.cds-menu-label-wraps span.truncate') ||
+        el.querySelector('span.truncate');
+      const descEl = el.querySelector('span.text-footnote.text-secondary');
+      const name = (nameEl?.textContent || id).replace(/\s+/g, ' ').trim();
+      const description = (descEl?.textContent || '').replace(/\s+/g, ' ').trim();
+      const selected = el.getAttribute('aria-checked') === 'true';
+      return {
+        id,
+        name,
+        description,
+        selected,
+        inSubmenu: Boolean(inSubmenu),
+      };
+    });
+
+    const lockedCount = menuEl.querySelectorAll(
+      '[role="menuitem"][data-model-id][data-cds-needs-page]',
+    ).length;
+
+    return { models, lockedCount };
+  }
+
+  function extractEffortsFromMenu(menuEl) {
+    if (!menuEl) return [];
+    const radioEls = Array.from(menuEl.querySelectorAll('[role="menuitemradio"][data-effort-id]'));
+    return radioEls.map((el) => {
+      const id = (el.getAttribute('data-effort-id') || '').trim();
+      const nameEl =
+        el.querySelector('.cds-menu-label-wraps span.truncate') ||
+        el.querySelector('span.truncate');
+      const badgeEl = el.querySelector('[data-cds="Badge"]');
+      const name = (nameEl?.textContent || id).replace(/\s+/g, ' ').trim();
+      const badge = (badgeEl?.textContent || '').replace(/\s+/g, ' ').trim();
+      const selected = el.getAttribute('aria-checked') === 'true';
+      return { id, name, badge, selected };
+    });
+  }
+
+  function normalizeLookup(val) {
+    return String(val || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9.]+/g, ' ')
+      .trim();
+  }
+
+  async function listClaudeModelsAndEfforts(scope = 'all') {
+    if (modelMenuBusy) {
+      return { ok: false, error: 'Ya hay una operación de modelo en curso.' };
+    }
+    const btn = findModelSelectorButton();
+    if (!btn) {
+      return { ok: false, error: 'No se encontró el selector de modelo en claude.ai.' };
+    }
+
+    const wantModels = scope !== 'efforts';
+    const wantEfforts = scope !== 'models';
+
+    modelMenuBusy = true;
+    try {
+      const beforeInfo = readCurrentModelFromDom();
+      const mainMenu = await openModelMainMenu(btn);
+      if (!mainMenu) {
+        return {
+          ok: false,
+          currentModel: beforeInfo.label || null,
+          currentEffort: beforeInfo.effort || null,
+          error: 'No se abrió el menú de modelos al pulsar el selector.',
+        };
+      }
+
+      const mainParsed = extractModelsFromMenu(mainMenu, false);
+      const modelsById = new Map();
+      if (wantModels) {
+        for (const m of mainParsed.models) {
+          if (m.id) modelsById.set(m.id, m);
+        }
+      }
+      let lockedCount = wantModels ? mainParsed.lockedCount : 0;
+      let efforts = [];
+
+      // 1) Leer submenú "Esfuerzo" / "Effort" si se solicitó
+      if (wantEfforts) {
+        const effortTrigger = findSubmenuTriggerInMenu(mainMenu, /(esfuerzo|effort)/i);
+        if (effortTrigger) {
+          const effortMenu = await openSubmenuFromTrigger(
+            mainMenu,
+            effortTrigger,
+            '[role="menuitemradio"][data-effort-id]',
+          );
+          if (effortMenu) {
+            efforts = extractEffortsFromMenu(effortMenu);
+          } else {
+            const directEfforts = extractEffortsFromMenu(document);
+            if (directEfforts.length > 0) efforts = directEfforts;
+          }
+        }
+      }
+
+      // 2) Leer submenú "Más modelos" / "More models" si se solicitó
+      if (wantModels) {
+        const moreTrigger = findSubmenuTriggerInMenu(mainMenu, /(m[aá]s\s+modelos|more\s+models)/i);
+        if (moreTrigger) {
+          const moreMenu = await openSubmenuFromTrigger(
+            mainMenu,
+            moreTrigger,
+            '[data-model-id]',
+          );
+          if (moreMenu) {
+            const moreParsed = extractModelsFromMenu(moreMenu, true);
+            lockedCount += moreParsed.lockedCount;
+            for (const m of moreParsed.models) {
+              if (m.id && !modelsById.has(m.id)) {
+                modelsById.set(m.id, m);
+              }
+            }
+          }
+        }
+      }
+
+      await closeModelMenus(btn);
+      const afterInfo = readCurrentModelFromDom();
+      const selectedEffortObj = efforts.find((e) => e.selected);
+
+      return {
+        ok: true,
+        scope,
+        currentModel: afterInfo.label || beforeInfo.label || null,
+        currentModelName: afterInfo.name || beforeInfo.name || null,
+        currentEffort: selectedEffortObj?.name || afterInfo.effort || beforeInfo.effort || null,
+        models: Array.from(modelsById.values()),
+        efforts,
+        lockedCount,
+      };
+    } catch (err) {
+      try {
+        await closeModelMenus(btn);
+      } catch {
+        // Ignorar
+      }
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      modelMenuBusy = false;
+    }
+  }
+
+  function findMatchingModelElement(menuEl, { modelId, modelName }) {
+    if (!menuEl) return null;
+    const radios = Array.from(menuEl.querySelectorAll('[role="menuitemradio"][data-model-id]'));
+    if (modelId) {
+      const targetId = String(modelId).trim().toLowerCase();
+      const exactId = radios.find(
+        (el) => (el.getAttribute('data-model-id') || '').trim().toLowerCase() === targetId,
+      );
+      if (exactId) return exactId;
+    }
+    const query = normalizeLookup(modelName || modelId);
+    if (!query) return null;
+
+    // 1) Coincidencia exacta por nombre o id normalizado
+    let match = radios.find((el) => {
+      const idNorm = normalizeLookup(el.getAttribute('data-model-id'));
+      const nameEl =
+        el.querySelector('.cds-menu-label-wraps span.truncate') ||
+        el.querySelector('span.truncate');
+      const nameNorm = normalizeLookup(nameEl?.textContent || '');
+      return nameNorm === query || idNorm === query;
+    });
+    if (match) return match;
+
+    // 2) Coincidencia parcial por nombre o id
+    match = radios.find((el) => {
+      const idNorm = normalizeLookup(el.getAttribute('data-model-id'));
+      const nameEl =
+        el.querySelector('.cds-menu-label-wraps span.truncate') ||
+        el.querySelector('span.truncate');
+      const nameNorm = normalizeLookup(nameEl?.textContent || '');
+      return nameNorm.includes(query) || idNorm.includes(query);
+    });
+    return match || null;
+  }
+
+  function findMatchingEffortElement(menuEl, effortQuery) {
+    if (!menuEl) return null;
+    const radios = Array.from(menuEl.querySelectorAll('[role="menuitemradio"][data-effort-id]'));
+    const q = normalizeLookup(effortQuery);
+    if (!q) return null;
+
+    const aliases = {
+      bajo: 'low',
+      low: 'low',
+      medio: 'medium',
+      medium: 'medium',
+      normal: 'medium',
+      alto: 'high',
+      high: 'high',
+      extra: 'xhigh',
+      xhigh: 'xhigh',
+      max: 'max',
+      maximo: 'max',
+    };
+    const canonicalId = aliases[q] || q;
+
+    return (
+      radios.find((el) => (el.getAttribute('data-effort-id') || '').toLowerCase() === canonicalId) ||
+      radios.find((el) => {
+        const nameEl =
+          el.querySelector('.cds-menu-label-wraps span.truncate') ||
+          el.querySelector('span.truncate');
+        return normalizeLookup(nameEl?.textContent || '').includes(q);
+      }) ||
+      null
+    );
+  }
+
+  async function selectClaudeModelOrEffort({ modelId = '', modelName = '', effort = '' } = {}) {
+    if (modelMenuBusy) {
+      return { ok: false, error: 'Ya hay una operación de modelo en curso.' };
+    }
+    const btn = findModelSelectorButton();
+    if (!btn) {
+      return { ok: false, error: 'No se encontró el selector de modelo en claude.ai.' };
+    }
+
+    modelMenuBusy = true;
+    try {
+      let selectedName = '';
+      let selectedEffort = '';
+
+      if (modelId || modelName) {
+        const mainMenu = await openModelMainMenu(btn);
+        if (!mainMenu) {
+          return { ok: false, error: 'No se pudo abrir el menú de modelos en claude.ai.' };
+        }
+
+        let targetEl = findMatchingModelElement(mainMenu, { modelId, modelName });
+        if (!targetEl) {
+          const moreTrigger = findSubmenuTriggerInMenu(
+            mainMenu,
+            /(m[aá]s\s+modelos|more\s+models)/i,
+          );
+          if (moreTrigger) {
+            const moreMenu = await openSubmenuFromTrigger(mainMenu, moreTrigger, '[data-model-id]');
+            if (moreMenu) {
+              targetEl = findMatchingModelElement(moreMenu, { modelId, modelName });
+              if (!targetEl) {
+                // Comprobar si existe pero bloqueado por plan
+                const q = normalizeLookup(modelName || modelId);
+                const lockedEl = Array.from(
+                  moreMenu.querySelectorAll('[role="menuitem"][data-model-id][data-cds-needs-page]'),
+                ).find((el) => {
+                  const idN = normalizeLookup(el.getAttribute('data-model-id'));
+                  const nameN = normalizeLookup(el.querySelector('span.truncate')?.textContent || '');
+                  return idN === q || nameN === q || nameN.includes(q);
+                });
+                if (lockedEl) {
+                  const lockedName =
+                    lockedEl.querySelector('span.truncate')?.textContent?.trim() || modelName || modelId;
+                  await closeModelMenus(btn);
+                  return {
+                    ok: false,
+                    error: `El modelo "${lockedName}" requiere mejorar tu plan de Claude.`,
+                  };
+                }
+              }
+            }
+          }
+        }
+
+        if (!targetEl) {
+          await closeModelMenus(btn);
+          return {
+            ok: false,
+            error: `No se encontró un modelo disponible que coincida con "${modelName || modelId}".`,
+          };
+        }
+
+        selectedName =
+          targetEl.querySelector('.cds-menu-label-wraps span.truncate, span.truncate')?.textContent?.trim() ||
+          targetEl.getAttribute('data-model-id') ||
+          '';
+        dispatchBaseUiPointerClick(targetEl);
+        await sleepMs(220);
+        await closeModelMenus(btn);
+      }
+
+      if (effort) {
+        const mainMenu = await openModelMainMenu(btn);
+        if (!mainMenu) {
+          return { ok: false, error: 'No se pudo abrir el menú para cambiar el esfuerzo.' };
+        }
+        const effortTrigger = findSubmenuTriggerInMenu(mainMenu, /(esfuerzo|effort)/i);
+        if (!effortTrigger) {
+          await closeModelMenus(btn);
+          return {
+            ok: false,
+            error: 'El modelo actual no expone selector de esfuerzo en claude.ai.',
+          };
+        }
+        const effortMenu =
+          (await openSubmenuFromTrigger(
+            mainMenu,
+            effortTrigger,
+            '[role="menuitemradio"][data-effort-id]',
+          )) || document;
+        const effortEl = findMatchingEffortElement(effortMenu, effort);
+        if (!effortEl) {
+          await closeModelMenus(btn);
+          return {
+            ok: false,
+            error: `No se encontró el nivel de esfuerzo "${effort}" (disponibles: Bajo, Medio, Alto, Extra, Máx).`,
+          };
+        }
+        selectedEffort =
+          effortEl.querySelector('.cds-menu-label-wraps span.truncate, span.truncate')?.textContent?.trim() ||
+          effortEl.getAttribute('data-effort-id') ||
+          '';
+        dispatchBaseUiPointerClick(effortEl);
+        await sleepMs(220);
+        await closeModelMenus(btn);
+      }
+
+      const afterInfo = readCurrentModelFromDom();
+      pushSnapshotToBackground(true);
+      return {
+        ok: true,
+        currentModel: afterInfo.label || null,
+        currentModelName: afterInfo.name || null,
+        currentEffort: afterInfo.effort || selectedEffort || null,
+        selectedName: selectedName || afterInfo.name || '',
+        selectedEffort: selectedEffort || afterInfo.effort || '',
+      };
+    } catch (err) {
+      try {
+        await closeModelMenus(btn);
+      } catch {
+        // Ignorar
+      }
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      modelMenuBusy = false;
+    }
   }
 
   const DOCK_HOST_ID = 'ctm-claude-dock-host';
@@ -1124,6 +1799,36 @@
       return true;
     }
 
+    if (message.type === 'CLAUDE_LIST_MODELS') {
+      const scope =
+        message.scope === 'models' || message.scope === 'efforts' ? message.scope : 'all';
+      listClaudeModelsAndEfforts(scope)
+        .then((result) => sendResponse(result))
+        .catch((err) =>
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      return true;
+    }
+
+    if (message.type === 'CLAUDE_SELECT_MODEL') {
+      selectClaudeModelOrEffort({
+        modelId: typeof message.modelId === 'string' ? message.modelId : '',
+        modelName: typeof message.modelName === 'string' ? message.modelName : '',
+        effort: typeof message.effort === 'string' ? message.effort : '',
+      })
+        .then((result) => sendResponse(result))
+        .catch((err) =>
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      return true;
+    }
+
     if (message.type === 'CLAUDE_INSERT_TEXT') {
       const text = typeof message.text === 'string' ? message.text : '';
       if (!text.trim()) {
@@ -1186,6 +1891,7 @@
       editorReady: Boolean(editorReady),
       convId: data.convId || null,
       convTitle: data.convTitle || '',
+      currentModel: data.currentModel || '',
       totalMessages: data.totalMessages || 0,
       humanMessageCount: data.humanMessageCount || 0,
       streaming: Boolean(data.streaming),

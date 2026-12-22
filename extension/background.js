@@ -46,7 +46,13 @@ let persistTimer = null;
 
 const sidepanelPorts = new Set();
 const lastDockBannerKeys = new Map(); // tabId -> key
-const tabConversations = new Map(); // tabId -> { convTitle, messages }
+const tabConversations = new Map(); // tabId -> { convTitle, currentModel, currentEffort, messages }
+
+// Identidad de perfil/navegador y soporte multi-ventana/multi-pestaña
+const CLIENT_ID_STORAGE_KEY = 'ctm_client_id_v1';
+let extensionClientId = '';
+let cliPinnedTabId = null;
+let knownClaudeTabs = []; // Array<{ tabId, windowId, title, url, active }>
 
 // WebSocket hacia la CLI local (modo Remote Web bidireccional)
 const KEEPALIVE_ALARM_NAME = 'ctm-keepalive';
@@ -301,16 +307,95 @@ function ensureKeepaliveAlarm(active) {
   }
 }
 
+function detectBrowserLabel() {
+  try {
+    const brands = navigator?.userAgentData?.brands;
+    if (Array.isArray(brands)) {
+      const names = brands.map((b) => String(b.brand || ''));
+      if (names.some((n) => /brave/i.test(n))) return 'Brave';
+      if (names.some((n) => /edge/i.test(n))) return 'Edge';
+      if (names.some((n) => /opera/i.test(n))) return 'Opera';
+      if (names.some((n) => /vivaldi/i.test(n))) return 'Vivaldi';
+    }
+    const ua = String(navigator?.userAgent || '');
+    if (/Edg\//i.test(ua)) return 'Edge';
+    if (/OPR\//i.test(ua)) return 'Opera';
+    if (/Vivaldi/i.test(ua)) return 'Vivaldi';
+    if (/Brave/i.test(ua)) return 'Brave';
+    if (/Chrome\//i.test(ua)) return 'Chrome';
+  } catch {
+    // Ignorar
+  }
+  return 'Browser';
+}
+
+async function ensureExtensionClientId() {
+  if (extensionClientId) return extensionClientId;
+  try {
+    if (chrome?.storage?.local) {
+      const data = await chrome.storage.local.get(CLIENT_ID_STORAGE_KEY);
+      if (typeof data[CLIENT_ID_STORAGE_KEY] === 'string' && data[CLIENT_ID_STORAGE_KEY].trim()) {
+        extensionClientId = data[CLIENT_ID_STORAGE_KEY].trim();
+        return extensionClientId;
+      }
+      const generated = `ext_${Math.random().toString(36).slice(2, 8)}`;
+      extensionClientId = generated;
+      await chrome.storage.local.set({ [CLIENT_ID_STORAGE_KEY]: generated });
+      return extensionClientId;
+    }
+  } catch {
+    // Ignorar
+  }
+  extensionClientId = `ext_${Math.random().toString(36).slice(2, 8)}`;
+  return extensionClientId;
+}
+
+async function refreshKnownClaudeTabs() {
+  if (!chrome?.tabs?.query) return knownClaudeTabs;
+  try {
+    const tabs = await chrome.tabs.query({ url: 'https://claude.ai/*' });
+    knownClaudeTabs = tabs
+      .filter((t) => typeof t.id === 'number' && CTM.isClaudeUrl(t.url))
+      .map((t) => ({
+        tabId: t.id,
+        windowId: typeof t.windowId === 'number' ? t.windowId : 0,
+        title: typeof t.title === 'string' ? t.title.replace(/\s*[-–—]\s*Claude\s*$/i, '').trim() : '',
+        url: t.url || '',
+        active: Boolean(t.active),
+      }));
+
+    // Si la pestaña fijada por la CLI se cerró, limpiar el pin
+    if (
+      typeof cliPinnedTabId === 'number' &&
+      !knownClaudeTabs.some((t) => t.tabId === cliPinnedTabId)
+    ) {
+      cliPinnedTabId = null;
+    }
+  } catch {
+    // Ignorar
+  }
+  return knownClaudeTabs;
+}
+
 async function resolveTargetClaudeTabId(preferredTabId = null) {
-  if (typeof preferredTabId === 'number') {
+  const effectivePreferred =
+    typeof preferredTabId === 'number'
+      ? preferredTabId
+      : typeof cliPinnedTabId === 'number'
+        ? cliPinnedTabId
+        : null;
+
+  if (typeof effectivePreferred === 'number') {
     try {
-      const tab = await chrome.tabs.get(preferredTabId);
+      const tab = await chrome.tabs.get(effectivePreferred);
       if (tab && CTM.isClaudeUrl(tab.url)) {
-        protectClaudeTabFromDiscard(preferredTabId);
-        return preferredTabId;
+        protectClaudeTabFromDiscard(effectivePreferred);
+        return effectivePreferred;
       }
     } catch {
-      // Pestaña cerrada o ya no está en Claude
+      if (effectivePreferred === cliPinnedTabId) {
+        cliPinnedTabId = null;
+      }
     }
   }
 
@@ -556,6 +641,9 @@ async function detectCli({ silent = false } = {}) {
 // ===========================================================================
 
 function getPrimaryClaudeTabState() {
+  if (typeof cliPinnedTabId === 'number' && tabStates[String(cliPinnedTabId)]) {
+    return tabStates[String(cliPinnedTabId)];
+  }
   if (activeClaudeTabId !== null && tabStates[String(activeClaudeTabId)]) {
     return tabStates[String(activeClaudeTabId)];
   }
@@ -563,16 +651,73 @@ function getPrimaryClaudeTabState() {
   return all[0] || null;
 }
 
+function buildClaudeTabsSummary() {
+  const byTabId = new Map();
+
+  for (const kt of knownClaudeTabs) {
+    const st = tabStates[String(kt.tabId)] || null;
+    const conv = tabConversations.get(kt.tabId) || null;
+    const convId =
+      st && st.currentConvKey && !String(st.currentConvKey).startsWith('tab:')
+        ? st.currentConvKey
+        : null;
+    byTabId.set(kt.tabId, {
+      tabId: kt.tabId,
+      windowId: kt.windowId,
+      convId,
+      convTitle: conv?.convTitle || kt.title || 'Chat de Claude',
+      currentModel: conv?.currentModel || null,
+      currentEffort: conv?.currentEffort || null,
+      url: st?.url || kt.url || '',
+      claudeReady: Boolean(st ? st.editorReady : true),
+      streaming: Boolean(st && st.streaming),
+      activeInBrowser: Boolean(kt.active),
+      messageCount: Array.isArray(conv?.messages) ? conv.messages.length : 0,
+    });
+  }
+
+  for (const st of Object.values(tabStates)) {
+    if (byTabId.has(st.tabId)) continue;
+    const conv = tabConversations.get(st.tabId) || null;
+    const convId =
+      st.currentConvKey && !String(st.currentConvKey).startsWith('tab:')
+        ? st.currentConvKey
+        : null;
+    byTabId.set(st.tabId, {
+      tabId: st.tabId,
+      windowId: 0,
+      convId,
+      convTitle: conv?.convTitle || 'Chat de Claude',
+      currentModel: conv?.currentModel || null,
+      currentEffort: conv?.currentEffort || null,
+      url: st.url || '',
+      claudeReady: Boolean(st.editorReady),
+      streaming: Boolean(st.streaming),
+      activeInBrowser: st.tabId === activeClaudeTabId,
+      messageCount: Array.isArray(conv?.messages) ? conv.messages.length : 0,
+    });
+  }
+
+  return Array.from(byTabId.values());
+}
+
 function buildRemoteClaudePayload() {
   const st = getPrimaryClaudeTabState();
   const conv = st ? tabConversations.get(st.tabId) : null;
   const confirmItem = feedItems.find((item) => item.status === 'confirm') || null;
+  const tabs = buildClaudeTabsSummary();
 
   return {
-    connected: Boolean(st),
+    clientId: extensionClientId || 'ext_default',
+    browserLabel: detectBrowserLabel(),
+    activeTabId: st?.tabId ?? tabs[0]?.tabId ?? null,
+    tabs,
+    connected: Boolean(st || tabs.length > 0),
     claudeReady: Boolean(st && st.editorReady),
     convId: st && st.currentConvKey && !String(st.currentConvKey).startsWith('tab:') ? st.currentConvKey : null,
     convTitle: conv?.convTitle || 'Chat de Claude',
+    currentModel: conv?.currentModel || null,
+    currentEffort: conv?.currentEffort || null,
     url: st?.url || '',
     streaming: Boolean(st && st.streaming),
     messages: Array.isArray(conv?.messages) ? conv.messages : [],
@@ -622,10 +767,12 @@ function startRemoteActiveScanLoop() {
     isScanningRemoteTab = true;
     void (async () => {
       try {
+        await refreshKnownClaudeTabs();
         const targetId = await resolveTargetClaudeTabId();
         if (targetId !== null) {
           await scanClaudeTab(targetId);
         }
+        pushRemoteClaudeStateToCli(false);
       } finally {
         isScanningRemoteTab = false;
       }
@@ -705,6 +852,8 @@ async function handleCliWsMessage(rawText) {
   if (msg.type === 'pong') return;
 
   if (msg.type === 'remote_request_sync') {
+    await ensureExtensionClientId();
+    await refreshKnownClaudeTabs();
     const targetId = await resolveTargetClaudeTabId();
     if (targetId !== null) {
       await scanClaudeTab(targetId);
@@ -715,14 +864,70 @@ async function handleCliWsMessage(rawText) {
     return;
   }
 
+  if (msg.type === 'remote_select_tab') {
+    const requestedTabId = typeof msg.tabId === 'number' ? msg.tabId : null;
+    await refreshKnownClaudeTabs();
+    if (requestedTabId !== null) {
+      cliPinnedTabId = requestedTabId;
+      activeClaudeTabId = requestedTabId;
+      await scanClaudeTab(requestedTabId);
+    }
+    pushRemoteClaudeStateToCli(true);
+    return;
+  }
+
+  if (msg.type === 'remote_get_transcript') {
+    const id = typeof msg.id === 'string' ? msg.id : '';
+    const requestedTabId = typeof msg.tabId === 'number' ? msg.tabId : null;
+    const targetId = await resolveTargetClaudeTabId(requestedTabId);
+    let payload = {
+      type: 'remote_transcript_result',
+      id,
+      ok: false,
+      tabId: targetId,
+      convTitle: 'Chat de Claude',
+      url: '',
+      currentModel: null,
+      currentEffort: null,
+      messages: [],
+      error: 'No hay ninguna pestaña de claude.ai abierta en este navegador.',
+    };
+    if (targetId !== null) {
+      try {
+        await scanClaudeTab(targetId);
+        const st = tabStates[String(targetId)] || null;
+        const conv = tabConversations.get(targetId) || null;
+        payload = {
+          type: 'remote_transcript_result',
+          id,
+          ok: true,
+          tabId: targetId,
+          convTitle: conv?.convTitle || 'Chat de Claude',
+          url: st?.url || '',
+          currentModel: conv?.currentModel || null,
+          currentEffort: conv?.currentEffort || null,
+          messages: Array.isArray(conv?.messages) ? conv.messages : [],
+          error: '',
+        };
+      } catch (err) {
+        payload.error = err instanceof Error ? err.message : 'Error leyendo el historial del chat.';
+      }
+    }
+    if (cliWs && cliWs.readyState === WebSocket.OPEN) {
+      cliWs.send(JSON.stringify(payload));
+    }
+    return;
+  }
+
   if (msg.type === 'remote_send') {
     const id = typeof msg.id === 'string' ? msg.id : '';
     const rawText = typeof msg.text === 'string' ? msg.text : '';
     const mode = msg.mode === 'append' ? 'append' : 'replace';
     const autoSend = msg.autoSend !== false;
     const prependProtocol = Boolean(msg.prependProtocol);
+    const requestedTabId = typeof msg.targetTabId === 'number' ? msg.targetTabId : null;
 
-    const targetId = await resolveTargetClaudeTabId();
+    const targetId = await resolveTargetClaudeTabId(requestedTabId);
     if (targetId === null) {
       if (cliWs && cliWs.readyState === WebSocket.OPEN) {
         cliWs.send(
@@ -768,8 +973,9 @@ async function handleCliWsMessage(rawText) {
 
   if (msg.type === 'remote_send_prompt') {
     const id = typeof msg.id === 'string' ? msg.id : '';
+    const requestedTabId = typeof msg.targetTabId === 'number' ? msg.targetTabId : null;
     await detectCli({ silent: true });
-    const targetId = await resolveTargetClaudeTabId();
+    const targetId = await resolveTargetClaudeTabId(requestedTabId);
     const res =
       targetId !== null
         ? await writeTextToClaude(CTM.buildCtmProtocolPrompt(lastHealth), {
@@ -813,6 +1019,102 @@ async function handleCliWsMessage(rawText) {
     return;
   }
 
+  if (msg.type === 'remote_list_models') {
+    const id = typeof msg.id === 'string' ? msg.id : '';
+    const scope = msg.scope === 'models' || msg.scope === 'efforts' ? msg.scope : 'all';
+    const requestedTabId = typeof msg.targetTabId === 'number' ? msg.targetTabId : null;
+    const targetId = await resolveTargetClaudeTabId(requestedTabId);
+    let res;
+    if (targetId === null) {
+      res = { ok: false, error: 'No hay ninguna pestaña de claude.ai abierta en Chrome.' };
+    } else {
+      try {
+        res = await CTM.sendMessageToClaudeTab(targetId, { type: 'CLAUDE_LIST_MODELS', scope });
+      } catch (err) {
+        res = {
+          ok: false,
+          error: err instanceof Error ? err.message : 'No se pudo consultar los modelos en Claude.',
+        };
+      }
+    }
+    if (res && res.ok && targetId !== null) {
+      const existing = tabConversations.get(targetId) || { convTitle: 'Chat de Claude', messages: [] };
+      tabConversations.set(targetId, {
+        ...existing,
+        currentModel: res.currentModel || existing.currentModel || null,
+        currentEffort: res.currentEffort || existing.currentEffort || null,
+      });
+      pushRemoteClaudeStateToCli(true);
+    }
+    if (cliWs && cliWs.readyState === WebSocket.OPEN) {
+      cliWs.send(
+        JSON.stringify({
+          type: 'remote_models_result',
+          id,
+          scope,
+          ok: Boolean(res?.ok),
+          currentModel: res?.currentModel || null,
+          currentModelName: res?.currentModelName || null,
+          currentEffort: res?.currentEffort || null,
+          models: Array.isArray(res?.models) ? res.models : [],
+          efforts: Array.isArray(res?.efforts) ? res.efforts : [],
+          lockedCount: typeof res?.lockedCount === 'number' ? res.lockedCount : 0,
+          error: res?.error || '',
+        }),
+      );
+    }
+    return;
+  }
+
+  if (msg.type === 'remote_select_model') {
+    const id = typeof msg.id === 'string' ? msg.id : '';
+    const requestedTabId = typeof msg.targetTabId === 'number' ? msg.targetTabId : null;
+    const targetId = await resolveTargetClaudeTabId(requestedTabId);
+    let res;
+    if (targetId === null) {
+      res = { ok: false, error: 'No hay ninguna pestaña de claude.ai abierta en Chrome.' };
+    } else {
+      try {
+        res = await CTM.sendMessageToClaudeTab(targetId, {
+          type: 'CLAUDE_SELECT_MODEL',
+          modelId: typeof msg.modelId === 'string' ? msg.modelId : '',
+          modelName: typeof msg.modelName === 'string' ? msg.modelName : '',
+          effort: typeof msg.effort === 'string' ? msg.effort : '',
+        });
+      } catch (err) {
+        res = {
+          ok: false,
+          error: err instanceof Error ? err.message : 'No se pudo cambiar el modelo en Claude.',
+        };
+      }
+    }
+    if (res && res.ok && targetId !== null) {
+      const existing = tabConversations.get(targetId) || { convTitle: 'Chat de Claude', messages: [] };
+      tabConversations.set(targetId, {
+        ...existing,
+        currentModel: res.currentModel || existing.currentModel || null,
+        currentEffort: res.currentEffort || existing.currentEffort || null,
+      });
+      pushRemoteClaudeStateToCli(true);
+    }
+    if (cliWs && cliWs.readyState === WebSocket.OPEN) {
+      cliWs.send(
+        JSON.stringify({
+          type: 'remote_model_select_ack',
+          id,
+          ok: Boolean(res?.ok),
+          currentModel: res?.currentModel || null,
+          currentModelName: res?.currentModelName || null,
+          currentEffort: res?.currentEffort || null,
+          selectedName: res?.selectedName || '',
+          selectedEffort: res?.selectedEffort || '',
+          error: res?.error || '',
+        }),
+      );
+    }
+    return;
+  }
+
   if (msg.type === 'remote_dock_action') {
     await handleDockActionPayload(msg.action, msg.itemId || null);
     pushRemoteClaudeStateToCli(true);
@@ -821,6 +1123,8 @@ async function handleCliWsMessage(rawText) {
 
 async function ensureCliWebSocket() {
   await ensureInitialized();
+  await ensureExtensionClientId();
+  await refreshKnownClaudeTabs();
   if (typeof WebSocket === 'undefined') return;
   const targetTabId = await resolveTargetClaudeTabId();
   if (targetTabId === null) {
@@ -1110,14 +1414,21 @@ function createOrUpdateItemFromBlock(
   status,
   { tabId, convKey, batchId = null, stepIndex = 1, stepTotal = 1 } = {},
 ) {
-  const blockType = block.blockType === 'delegate' ? 'delegate' : 'run';
+  const blockType =
+    block.blockType === 'delegate'
+      ? 'delegate'
+      : block.blockType === 'skill'
+        ? 'skill'
+        : 'run';
   const sensitivity =
-    blockType === 'delegate'
-      ? {
-          needsConfirm: Boolean(block.requiresConfirmByTag),
-          reason: block.requiresConfirmByTag ? 'Marcado [CTM:DELEGATE confirm] por Claude' : '',
-        }
-      : CTM.detectSensitiveCommand(block.command, Boolean(block.requiresConfirmByTag));
+    blockType === 'skill'
+      ? { needsConfirm: false, reason: '' }
+      : blockType === 'delegate'
+        ? {
+            needsConfirm: Boolean(block.requiresConfirmByTag),
+            reason: block.requiresConfirmByTag ? 'Marcado [CTM:DELEGATE confirm] por Claude' : '',
+          }
+        : CTM.detectSensitiveCommand(block.command, Boolean(block.requiresConfirmByTag));
   let item = findFeedItemByBlock(block.id, convKey);
 
   if (!item) {
@@ -1250,6 +1561,47 @@ async function executeSingleItem(item) {
   }
 
   const sourceName = sidepanelPorts.size > 0 ? 'chrome-sidepanel-terminal' : 'chrome-background-worker';
+
+  // Lectura automática de skill local ([CTM:SKILL])
+  if (item.blockType === 'skill') {
+    const startedAt = Date.now();
+    try {
+      let { res, data } = await CTM.readSkillRequest(config.port, config.token, item.command);
+      if (res.status === 401) {
+        const reconnected = await detectCli({ silent: true });
+        if (reconnected) {
+          ({ res, data } = await CTM.readSkillRequest(config.port, config.token, item.command));
+        }
+      }
+
+      if (!res.ok || !data?.ok) {
+        item.status = 'error';
+        item.exitCode = 1;
+        item.durationMs = Date.now() - startedAt;
+        item.error = data?.error || `No se pudo leer la skill "${item.command}" (HTTP ${res.status})`;
+        item.formattedForClaude = `No se pudo cargar la skill "${item.command}": ${item.error}`;
+        broadcastState();
+        return false;
+      }
+
+      item.exitCode = 0;
+      item.durationMs = Date.now() - startedAt;
+      item.stdout = data.content || '';
+      item.stderr = '';
+      item.formattedForClaude = data.formattedForClaude || data.content || '';
+      item.status = 'done';
+      broadcastState();
+      return true;
+    } catch {
+      isConnected = false;
+      cliStatusKind = 'err';
+      cliStatusText = 'CLI off';
+      item.status = 'error';
+      item.error = 'Se perdió la conexión con el servidor local de la CLI al leer la skill.';
+      broadcastState();
+      return false;
+    }
+  }
 
   // Delegación estructurada a agente ACP local ([CTM:DELEGATE])
   if (item.blockType === 'delegate') {
@@ -1572,8 +1924,17 @@ function syncProtocolBlocks(tabId, data, { editorReady = null, url = '' } = {}) 
   if (activeClaudeTabId === null) activeClaudeTabId = tabId;
 
   if (Array.isArray(data.messages) || typeof data.convTitle === 'string') {
+    const prevConv = tabConversations.get(tabId);
     tabConversations.set(tabId, {
       convTitle: typeof data.convTitle === 'string' && data.convTitle ? data.convTitle : 'Chat de Claude',
+      currentModel:
+        typeof data.currentModel === 'string' && data.currentModel
+          ? data.currentModel
+          : prevConv?.currentModel || null,
+      currentEffort:
+        typeof data.currentEffort === 'string' && data.currentEffort
+          ? data.currentEffort
+          : prevConv?.currentEffort || null,
       messages: Array.isArray(data.messages) ? data.messages : [],
     });
   }

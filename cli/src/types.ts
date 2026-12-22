@@ -6,7 +6,38 @@ export const DEFAULT_TIMEOUT_MS = 30_000;
 export const MAX_TIMEOUT_MS = 120_000;
 export const MAX_OUTPUT_BYTES = 64 * 1024;
 
-export type TuiMode = 'remote' | 'config' | 'install' | 'logs' | 'mcp' | 'agent';
+export type TuiMode = 'remote' | 'config' | 'install' | 'logs' | 'mcp' | 'agent' | 'skills';
+
+export type SkillScope = 'project' | 'claudia' | 'global';
+
+export interface InstalledSkill {
+  id: string;
+  name: string;
+  description: string;
+  filePath: string;
+  dirPath: string;
+  scope: SkillScope;
+  enabled: boolean;
+  removable: boolean;
+  source?: string;
+  installedAt?: string;
+  extraFiles: string[];
+}
+
+export interface SkillsSnapshot {
+  injectInPrompt: boolean;
+  skillsDir: string;
+  projectSkillsDir: string;
+  skills: InstalledSkill[];
+  enabledCount: number;
+}
+
+export interface HealthSkillSummary {
+  name: string;
+  description: string;
+  path: string;
+  scope: SkillScope;
+}
 
 export type AcpAgentStatus =
   | 'disconnected'
@@ -172,11 +203,58 @@ export interface RemoteConfirmRequest {
   confirmReason: string;
 }
 
+export interface ClaudeModelOption {
+  id: string;
+  name: string;
+  description: string;
+  selected: boolean;
+  inSubmenu?: boolean;
+}
+
+export interface ClaudeEffortOption {
+  id: string;
+  name: string;
+  badge?: string;
+  selected: boolean;
+}
+
+export interface ClaudeModelsState {
+  loading: boolean;
+  currentModel: string | null;
+  currentModelName: string | null;
+  currentEffort: string | null;
+  models: ClaudeModelOption[];
+  efforts: ClaudeEffortOption[];
+  lockedCount: number;
+  error: string | null;
+  updatedAt: string | null;
+}
+
+export interface ClaudeSessionTarget {
+  sessionKey: string;
+  clientId: string;
+  browserLabel: string;
+  tabId: number;
+  windowId: number;
+  convId: string | null;
+  convTitle: string;
+  currentModel: string | null;
+  currentEffort: string | null;
+  url: string;
+  claudeReady: boolean;
+  streaming: boolean;
+  activeInBrowser: boolean;
+  messageCount: number;
+  updatedAt: string;
+}
+
 export interface RemoteClaudeState {
   connected: boolean;
   claudeReady: boolean;
   convId: string | null;
   convTitle: string;
+  currentModel?: string | null;
+  currentEffort?: string | null;
   url: string;
   streaming: boolean;
   messages: RemoteClaudeMessage[];
@@ -241,6 +319,8 @@ export interface HealthResponse {
   acpAgentName: string | null;
   acpModel: string | null;
   acpPresets: string[];
+  skillsInjectEnabled: boolean;
+  skills: HealthSkillSummary[];
 }
 
 export interface BridgeSnapshot {
@@ -260,6 +340,9 @@ export interface BridgeSnapshot {
   totalExecuted: number;
   remoteConnected: boolean;
   remoteState: RemoteClaudeState | null;
+  claudeSessions: ClaudeSessionTarget[];
+  activeSessionKey: string | null;
+  claudeModels: ClaudeModelsState;
   pendingOutgoing: RemoteOutboxMessage[];
   mcpEnabled: boolean;
   mcpRequireAuth: boolean;
@@ -269,4 +352,5 @@ export interface BridgeSnapshot {
   mcpTasks: McpTaskItem[];
   mcpCallCount: number;
   acp: AcpAgentSnapshot;
+  skills: SkillsSnapshot;
 }

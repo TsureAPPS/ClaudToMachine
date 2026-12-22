@@ -7,10 +7,15 @@ import { createAcpAgentManager, type AcpAgentController } from './acp-client.ts'
 import { detectShell, executeCommand } from './executor.ts';
 import { handleMcpJsonRpcRequest, type McpExecutionBridge } from './mcp.ts';
 import { clearActiveSession, writeActiveSession } from './session-store.ts';
+import { createSkillsManager, type SkillsController } from './skills.ts';
 import {
   APP_NAME,
   APP_VERSION,
   type BridgeSnapshot,
+  type ClaudeEffortOption,
+  type ClaudeModelOption,
+  type ClaudeModelsState,
+  type ClaudeSessionTarget,
   type CommandJob,
   type ExecuteRequest,
   type ExecuteResponse,
@@ -18,6 +23,7 @@ import {
   type McpAutoApproveMode,
   type McpTaskItem,
   type McpToolCallEvent,
+  type RemoteClaudeMessage,
   type RemoteClaudeState,
   type RemoteOutboxMessage,
   type ServerConfig,
@@ -37,13 +43,42 @@ interface PendingApproval {
 }
 
 interface WsClientData {
+  connId: string;
+  browserIndex: number;
   origin: string | null;
   connectedAt: string;
+}
+
+interface RawBrowserTabSummary {
+  tabId: number;
+  windowId: number;
+  convId: string | null;
+  convTitle: string;
+  currentModel: string | null;
+  currentEffort: string | null;
+  url: string;
+  claudeReady: boolean;
+  streaming: boolean;
+  activeInBrowser: boolean;
+  messageCount: number;
+}
+
+interface BrowserClientState {
+  ws: ServerWebSocket<WsClientData>;
+  connId: string;
+  browserIndex: number;
+  clientId: string;
+  browserBaseLabel: string;
+  activeTabId: number | null;
+  tabs: RawBrowserTabSummary[];
+  lastState: RemoteClaudeState | null;
+  updatedAt: string;
 }
 
 export interface BridgeController {
   readonly server: ReturnType<typeof Bun.serve<WsClientData>>;
   readonly acp: AcpAgentController;
+  readonly skills: SkillsController;
   getSnapshot(): BridgeSnapshot;
   subscribe(listener: (snapshot: BridgeSnapshot) => void): () => void;
   approveJob(jobId: string): boolean;
@@ -57,6 +92,50 @@ export interface BridgeController {
     options?: { mode?: 'append' | 'replace'; autoSend?: boolean; prependProtocol?: boolean },
   ): { ok: boolean; id?: string; error?: string };
   sendRemotePrompt(): { ok: boolean; id?: string; error?: string };
+  listClaudeModels(scope?: 'all' | 'models' | 'efforts'): Promise<{
+    ok: boolean;
+    currentModel?: string | null;
+    currentModelName?: string | null;
+    currentEffort?: string | null;
+    models?: ClaudeModelOption[];
+    efforts?: ClaudeEffortOption[];
+    lockedCount?: number;
+    error?: string;
+  }>;
+  selectClaudeModel(params: {
+    modelId?: string;
+    modelName?: string;
+    effort?: string;
+  }): Promise<{
+    ok: boolean;
+    currentModel?: string | null;
+    currentModelName?: string | null;
+    currentEffort?: string | null;
+    selectedName?: string;
+    selectedEffort?: string;
+    error?: string;
+  }>;
+  selectClaudeSession(sessionKey: string): {
+    ok: boolean;
+    session?: ClaudeSessionTarget;
+    error?: string;
+  };
+  transferChatToSession(
+    targetSessionKey: string,
+    options?: {
+      sourceSessionKey?: string;
+      autoSend?: boolean;
+      includeProtocol?: boolean;
+    },
+  ): Promise<{
+    ok: boolean;
+    sourceSession?: ClaudeSessionTarget;
+    targetSession?: ClaudeSessionTarget;
+    messageCount?: number;
+    markdownLength?: number;
+    autoSent?: boolean;
+    error?: string;
+  }>;
   sendRemoteDockAction(
     action: 'approve' | 'reject' | 'pause' | 'reset' | 'resume',
     itemId?: string,
@@ -170,6 +249,8 @@ function sanitizeRemoteState(raw: unknown): RemoteClaudeState | null {
     claudeReady: Boolean(src.claudeReady),
     convId: typeof src.convId === 'string' ? src.convId : null,
     convTitle: typeof src.convTitle === 'string' && src.convTitle.trim() ? src.convTitle.trim() : 'Claude',
+    currentModel: typeof src.currentModel === 'string' && src.currentModel.trim() ? src.currentModel.trim() : null,
+    currentEffort: typeof src.currentEffort === 'string' && src.currentEffort.trim() ? src.currentEffort.trim() : null,
     url: typeof src.url === 'string' ? src.url : '',
     streaming: Boolean(src.streaming),
     messages,
@@ -277,14 +358,184 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
   const listeners = new Set<(snapshot: BridgeSnapshot) => void>();
 
   const wsClients = new Set<ServerWebSocket<WsClientData>>();
+  const browserClients = new Map<ServerWebSocket<WsClientData>, BrowserClientState>();
+  let nextBrowserIndex = 1;
+  let activeSessionKey: string | null = null;
   let remoteState: RemoteClaudeState | null = null;
+  const claudeModels: ClaudeModelsState = {
+    loading: false,
+    currentModel: null,
+    currentModelName: null,
+    currentEffort: null,
+    models: [],
+    efforts: [],
+    lockedCount: 0,
+    error: null,
+    updatedAt: null,
+  };
+  const pendingModelRequests = new Map<
+    string,
+    { resolve: (payload: Record<string, unknown>) => void; timer: ReturnType<typeof setTimeout> }
+  >();
+  const pendingSendAcks = new Map<
+    string,
+    { resolve: (payload: Record<string, unknown>) => void; timer: ReturnType<typeof setTimeout> }
+  >();
   const pendingOutgoing: RemoteOutboxMessage[] = [];
   const mcpEvents: McpToolCallEvent[] = [];
   const mcpTasks: McpTaskItem[] = [];
   const acpAgent = createAcpAgentManager(config.cwd);
+  const skillsManager = createSkillsManager(config.cwd);
+
+  function sanitizeBrowserTabs(raw: unknown): RawBrowserTabSummary[] {
+    if (!Array.isArray(raw)) return [];
+    const out: RawBrowserTabSummary[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const tabId = typeof obj.tabId === 'number' && Number.isFinite(obj.tabId) ? obj.tabId : 0;
+      if (tabId <= 0) continue;
+      out.push({
+        tabId,
+        windowId: typeof obj.windowId === 'number' && Number.isFinite(obj.windowId) ? obj.windowId : 0,
+        convId: typeof obj.convId === 'string' && obj.convId.trim() ? obj.convId.trim() : null,
+        convTitle:
+          typeof obj.convTitle === 'string' && obj.convTitle.trim()
+            ? obj.convTitle.trim()
+            : 'Chat de Claude',
+        currentModel:
+          typeof obj.currentModel === 'string' && obj.currentModel.trim()
+            ? obj.currentModel.trim()
+            : null,
+        currentEffort:
+          typeof obj.currentEffort === 'string' && obj.currentEffort.trim()
+            ? obj.currentEffort.trim()
+            : null,
+        url: typeof obj.url === 'string' ? obj.url : '',
+        claudeReady: Boolean(obj.claudeReady),
+        streaming: Boolean(obj.streaming),
+        activeInBrowser: Boolean(obj.activeInBrowser),
+        messageCount:
+          typeof obj.messageCount === 'number' && Number.isFinite(obj.messageCount)
+            ? obj.messageCount
+            : 0,
+      });
+    }
+    return out;
+  }
+
+  function buildClaudeSessions(): ClaudeSessionTarget[] {
+    const clients = Array.from(browserClients.values());
+    const multiBrowser = clients.length > 1;
+    const sessions: ClaudeSessionTarget[] = [];
+
+    for (const client of clients) {
+      const label = multiBrowser
+        ? `${client.browserBaseLabel} #${client.browserIndex}`
+        : client.browserBaseLabel;
+
+      if (client.tabs.length > 0) {
+        for (const tab of client.tabs) {
+          sessions.push({
+            sessionKey: `${client.clientId}:${tab.tabId}`,
+            clientId: client.clientId,
+            browserLabel: label,
+            tabId: tab.tabId,
+            windowId: tab.windowId,
+            convId: tab.convId,
+            convTitle: tab.convTitle,
+            currentModel: tab.currentModel,
+            currentEffort: tab.currentEffort,
+            url: tab.url,
+            claudeReady: tab.claudeReady,
+            streaming: tab.streaming,
+            activeInBrowser: tab.activeInBrowser,
+            messageCount: tab.messageCount,
+            updatedAt: client.updatedAt,
+          });
+        }
+      } else if (client.lastState && client.lastState.connected) {
+        const tabId = client.activeTabId ?? 0;
+        sessions.push({
+          sessionKey: `${client.clientId}:${tabId}`,
+          clientId: client.clientId,
+          browserLabel: label,
+          tabId,
+          windowId: 0,
+          convId: client.lastState.convId,
+          convTitle: client.lastState.convTitle,
+          currentModel: client.lastState.currentModel ?? null,
+          currentEffort: client.lastState.currentEffort ?? null,
+          url: client.lastState.url,
+          claudeReady: client.lastState.claudeReady,
+          streaming: client.lastState.streaming,
+          activeInBrowser: true,
+          messageCount: client.lastState.messages.length,
+          updatedAt: client.updatedAt,
+        });
+      }
+    }
+
+    return sessions;
+  }
+
+  function findClientAndSession(
+    sessionKey?: string | null,
+  ): { client: BrowserClientState; session: ClaudeSessionTarget } | null {
+    const sessions = buildClaudeSessions();
+    if (sessions.length === 0) return null;
+
+    let target: ClaudeSessionTarget | undefined;
+    if (sessionKey) {
+      target = sessions.find((s) => s.sessionKey === sessionKey);
+    }
+    if (!target && activeSessionKey) {
+      target = sessions.find((s) => s.sessionKey === activeSessionKey);
+    }
+    if (!target) {
+      target = sessions.find((s) => s.claudeReady) ?? sessions[0];
+      if (target) {
+        activeSessionKey = target.sessionKey;
+      }
+    }
+    if (!target) return null;
+
+    const client = Array.from(browserClients.values()).find((c) => c.clientId === target!.clientId);
+    if (!client) return null;
+    return { client, session: target };
+  }
+
+  function sendToTargetWs(
+    payload: Record<string, unknown>,
+    explicitSessionKey?: string | null,
+  ): boolean {
+    const resolved = findClientAndSession(explicitSessionKey);
+    if (resolved) {
+      const enriched =
+        resolved.session.tabId > 0 && payload.targetTabId === undefined
+          ? { ...payload, targetTabId: resolved.session.tabId }
+          : payload;
+      try {
+        resolved.client.ws.send(JSON.stringify(enriched));
+        return true;
+      } catch {
+        wsClients.delete(resolved.client.ws);
+        browserClients.delete(resolved.client.ws);
+      }
+    }
+    return broadcastWs(payload);
+  }
 
   function getSnapshot(): BridgeSnapshot {
     const cliAutoActive = isCliAutoApproveActive();
+    const sessions = buildClaudeSessions();
+    if (activeSessionKey && !sessions.some((s) => s.sessionKey === activeSessionKey)) {
+      const fallback = sessions.find((s) => s.claudeReady) ?? sessions[0] ?? null;
+      activeSessionKey = fallback?.sessionKey ?? null;
+    } else if (!activeSessionKey && sessions.length > 0) {
+      activeSessionKey = (sessions.find((s) => s.claudeReady) ?? sessions[0])!.sessionKey;
+    }
+
     return {
       host: config.host,
       port: config.port,
@@ -311,6 +562,13 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
             pendingConfirm: remoteState.pendingConfirm ? { ...remoteState.pendingConfirm } : null,
           }
         : null,
+      claudeSessions: sessions,
+      activeSessionKey,
+      claudeModels: {
+        ...claudeModels,
+        models: claudeModels.models.map((m) => ({ ...m })),
+        efforts: claudeModels.efforts.map((e) => ({ ...e })),
+      },
       pendingOutgoing: pendingOutgoing.map((m) => ({ ...m })),
       mcpEnabled,
       mcpRequireAuth,
@@ -323,6 +581,7 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
       mcpTasks: mcpTasks.map((t) => ({ ...t })),
       mcpCallCount,
       acp: acpAgent.getSnapshot(),
+      skills: skillsManager.getSnapshot(),
     };
   }
 
@@ -331,6 +590,9 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
     if (acpSubscribed) return;
     acpSubscribed = true;
     acpAgent.subscribe(() => {
+      emit();
+    });
+    skillsManager.subscribe(() => {
       emit();
     });
   }
@@ -674,7 +936,7 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
       pendingOutgoing.splice(0, pendingOutgoing.length - MAX_OUTGOING);
     }
 
-    const sent = broadcastWs({
+    const sent = sendToTargetWs({
       type: 'remote_send',
       id,
       text: clean,
@@ -702,7 +964,7 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
       };
     }
     const id = `rem_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
-    const sent = broadcastWs({
+    const sent = sendToTargetWs({
       type: 'remote_send_prompt',
       id,
     });
@@ -712,11 +974,690 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
     return { ok: true, id };
   }
 
+  function selectClaudeSession(sessionKey: string): {
+    ok: boolean;
+    session?: ClaudeSessionTarget;
+    error?: string;
+  } {
+    const sessions = buildClaudeSessions();
+    const target = sessions.find((s) => s.sessionKey === sessionKey);
+    if (!target) {
+      return { ok: false, error: `Sesión no encontrada o desconectada: ${sessionKey}` };
+    }
+    const client = Array.from(browserClients.values()).find((c) => c.clientId === target.clientId);
+    if (!client) {
+      return { ok: false, error: 'El navegador de esa sesión ya no está conectado.' };
+    }
+
+    activeSessionKey = target.sessionKey;
+
+    // Si el cliente ya tenía cargada esa misma pestaña, reflejar su último estado al instante
+    if (client.activeTabId === target.tabId && client.lastState) {
+      remoteState = client.lastState;
+    } else {
+      remoteState = {
+        connected: true,
+        claudeReady: target.claudeReady,
+        convId: target.convId,
+        convTitle: target.convTitle,
+        currentModel: target.currentModel,
+        currentEffort: target.currentEffort,
+        url: target.url,
+        streaming: target.streaming,
+        messages: [],
+        pendingConfirm: null,
+        chainPausedReason: null,
+        chainSteps: 0,
+        maxChainSteps: 5,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+
+    claudeModels.currentModel = target.currentModel;
+    claudeModels.currentEffort = target.currentEffort;
+
+    try {
+      client.ws.send(
+        JSON.stringify({
+          type: 'remote_select_tab',
+          tabId: target.tabId,
+        }),
+      );
+    } catch {
+      return { ok: false, error: 'No se pudo comunicar el cambio de pestaña al navegador.' };
+    }
+
+    emit();
+    return { ok: true, session: target };
+  }
+
+  function fetchTranscriptFromSession(
+    client: BrowserClientState,
+    tabId: number,
+  ): Promise<{
+    ok: boolean;
+    convTitle: string;
+    url: string;
+    currentModel: string | null;
+    messages: RemoteClaudeMessage[];
+    error?: string;
+  }> {
+    const id = `tr_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
+    return new Promise((resolvePromise) => {
+      const timer = setTimeout(() => {
+        pendingModelRequests.delete(id);
+        // Fallback al estado en memoria si es la pestaña activa del cliente
+        if (client.activeTabId === tabId && client.lastState) {
+          resolvePromise({
+            ok: true,
+            convTitle: client.lastState.convTitle,
+            url: client.lastState.url,
+            currentModel: client.lastState.currentModel ?? null,
+            messages: client.lastState.messages,
+          });
+          return;
+        }
+        resolvePromise({
+          ok: false,
+          convTitle: 'Chat de Claude',
+          url: '',
+          currentModel: null,
+          messages: [],
+          error: 'Tiempo agotado extrayendo el historial del chat origen.',
+        });
+      }, 8_000);
+
+      pendingModelRequests.set(id, {
+        timer,
+        resolve: (msg) => {
+          if (!msg.ok) {
+            resolvePromise({
+              ok: false,
+              convTitle: 'Chat de Claude',
+              url: '',
+              currentModel: null,
+              messages: [],
+              error: typeof msg.error === 'string' && msg.error ? msg.error : 'No se pudo leer el chat origen.',
+            });
+            return;
+          }
+          const rawMsgs = Array.isArray(msg.messages) ? msg.messages : [];
+          const messages: RemoteClaudeMessage[] = rawMsgs
+            .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+            .map((m, idx) => ({
+              id: typeof m.id === 'string' && m.id ? m.id : `tr_msg_${idx}`,
+              role: m.role === 'human' ? ('human' as const) : ('assistant' as const),
+              text: typeof m.text === 'string' ? m.text : '',
+              streaming: Boolean(m.streaming),
+            }));
+          resolvePromise({
+            ok: true,
+            convTitle:
+              typeof msg.convTitle === 'string' && msg.convTitle.trim()
+                ? msg.convTitle.trim()
+                : 'Chat de Claude',
+            url: typeof msg.url === 'string' ? msg.url : '',
+            currentModel:
+              typeof msg.currentModel === 'string' && msg.currentModel.trim()
+                ? msg.currentModel.trim()
+                : null,
+            messages,
+          });
+        },
+      });
+
+      try {
+        client.ws.send(
+          JSON.stringify({
+            type: 'remote_get_transcript',
+            id,
+            tabId,
+          }),
+        );
+      } catch {
+        clearTimeout(timer);
+        pendingModelRequests.delete(id);
+        resolvePromise({
+          ok: false,
+          convTitle: 'Chat de Claude',
+          url: '',
+          currentModel: null,
+          messages: [],
+          error: 'No se pudo solicitar el historial al navegador origen.',
+        });
+      }
+    });
+  }
+
+  function cleanMessageForHandoff(msg: RemoteClaudeMessage): { label: string; body: string } | null {
+    const raw = (msg.text || '').trim();
+    if (!raw) return null;
+
+    if (msg.role === 'human') {
+      // Quitar prefijo del protocolo CTM+ACP+SKILLS si fue el primer mensaje
+      const marker =
+        'Primera instrucción del usuario (actúa directamente siguiendo el protocolo anterior, sin repetir las reglas):';
+      const markerIdx = raw.indexOf(marker);
+      if (markerIdx >= 0) {
+        const cleanUser = raw.slice(markerIdx + marker.length).trim();
+        return cleanUser ? { label: 'Usuario', body: cleanUser } : null;
+      }
+
+      // Omitir el envío puro del protocolo sin pregunta
+      if (
+        raw.startsWith('Estás conectado a mi máquina mediante el puente local ClaudToMachine.') &&
+        raw.includes('Confirma brevemente en una frase que entendiste el protocolo')
+      ) {
+        return null;
+      }
+
+      // Compactar carga de skills para no duplicar 20KB de SKILL.md
+      const skillLoadMatch = raw.match(/^Skill cargada:\s*([^\n(]+)/i);
+      if (skillLoadMatch) {
+        return {
+          label: 'Sistema (Skill)',
+          body: `_Skill cargada en la sesión anterior: \`${skillLoadMatch[1]!.trim()}\`_`,
+        };
+      }
+
+      // Compactar salidas automáticas de comandos/delegación
+      if (
+        /^Comando ejecutado\b/i.test(raw) ||
+        /^Resultados del lote\b/i.test(raw) ||
+        /^Resultado del agente delegado\b/i.test(raw) ||
+        /^Comando agot[oó] el tiempo l[ií]mite/i.test(raw)
+      ) {
+        const compact =
+          raw.length > 1400 ? `${raw.slice(0, 1400).trimEnd()}\n... [salida resumida]` : raw;
+        return { label: 'Resultado local', body: compact };
+      }
+
+      return { label: 'Usuario', body: raw.slice(0, 4000) };
+    }
+
+    // Turno de Claude: quitar bloques [CTM:SKILL] / [CTM:RUN] crudos para no re-dispararlos en el chat destino
+    let cleaned = raw
+      .replace(/\[CTM:RUN[^\]]*\][\s\S]*?\[\/CTM:RUN\]/gi, '_(ejecutó comando en terminal)_')
+      .replace(/\[CTM:DELEGATE[^\]]*\][\s\S]*?\[\/CTM:DELEGATE\]/gi, '_(delegó tarea al agente ACP)_')
+      .replace(/\[CTM:SKILL[^\]]*\][\s\S]*?\[\/CTM:SKILL\]/gi, '_(cargó skill local)_')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+
+    if (!cleaned) return null;
+    if (cleaned.length > 4500) {
+      cleaned = `${cleaned.slice(0, 4500).trimEnd()}\n... [respuesta resumida]`;
+    }
+    return { label: 'Claude', body: cleaned };
+  }
+
+  function buildChatHandoffMarkdown(params: {
+    sourceSession: ClaudeSessionTarget;
+    convTitle: string;
+    currentModel: string | null;
+    messages: RemoteClaudeMessage[];
+  }): { markdown: string; includedTurns: number } {
+    const MAX_MD_CHARS = 22_000;
+    const entries: Array<{ label: string; body: string }> = [];
+
+    for (const msg of params.messages) {
+      const cleaned = cleanMessageForHandoff(msg);
+      if (cleaned) entries.push(cleaned);
+    }
+
+    // Construir de atrás hacia adelante si excede el presupuesto, priorizando los turnos más recientes
+    const chosen: Array<{ label: string; body: string }> = [];
+    let usedChars = 0;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const item = entries[i]!;
+      const cost = item.body.length + 40;
+      if (chosen.length > 0 && usedChars + cost > MAX_MD_CHARS) {
+        break;
+      }
+      chosen.unshift(item);
+      usedChars += cost;
+    }
+
+    const omittedCount = entries.length - chosen.length;
+    const nowStr = new Date().toLocaleString('es-ES', { hour12: false });
+    const lines: string[] = [
+      '# Contexto trasladado desde otra sesión de Claude',
+      '',
+      `- **Conversación origen:** ${params.convTitle || params.sourceSession.convTitle}`,
+      `- **Sesión origen:** ${params.sourceSession.browserLabel}${params.currentModel ? ` (${params.currentModel})` : ''}`,
+      `- **Directorio de trabajo:** \`${config.cwd}\``,
+      `- **Fecha de traslado:** ${nowStr}`,
+      `- **Turnos incluidos:** ${chosen.length}${omittedCount > 0 ? ` (${omittedCount} turnos antiguos omitidos por tamaño)` : ''}`,
+      '',
+      '---',
+      '',
+      '## Resumen cronológico de la conversación',
+      '',
+    ];
+
+    chosen.forEach((item, idx) => {
+      lines.push(`### ${idx + 1}. ${item.label}`, '', item.body, '');
+    });
+
+    lines.push(
+      '---',
+      '',
+      '## Continuidad',
+      'Retoma esta conversación exactamente donde quedó, respetando las decisiones, archivos y resultados anteriores sin repetir trabajo ya hecho. Confirma brevemente en una frase que recibiste el contexto trasladado y estás listo para continuar.',
+    );
+
+    return {
+      markdown: lines.join('\n'),
+      includedTurns: chosen.length,
+    };
+  }
+
+  async function transferChatToSession(
+    targetSessionKey: string,
+    options?: {
+      sourceSessionKey?: string;
+      autoSend?: boolean;
+      includeProtocol?: boolean;
+    },
+  ): Promise<{
+    ok: boolean;
+    sourceSession?: ClaudeSessionTarget;
+    targetSession?: ClaudeSessionTarget;
+    messageCount?: number;
+    markdownLength?: number;
+    autoSent?: boolean;
+    error?: string;
+  }> {
+    const sourceResolved = findClientAndSession(options?.sourceSessionKey ?? activeSessionKey);
+    const targetResolved = findClientAndSession(targetSessionKey);
+
+    if (!sourceResolved) {
+      return { ok: false, error: 'No hay una sesión origen activa para recopilar el chat.' };
+    }
+    if (!targetResolved) {
+      return { ok: false, error: 'La sesión destino ya no está conectada.' };
+    }
+    if (sourceResolved.session.sessionKey === targetResolved.session.sessionKey) {
+      return {
+        ok: false,
+        error: 'Elige una ventana, navegador o pestaña destino diferente a la sesión actual.',
+      };
+    }
+
+    // 1) Obtener historial fresco del chat origen
+    let sourceMessages: RemoteClaudeMessage[] = [];
+    let convTitle = sourceResolved.session.convTitle;
+    let currentModel = sourceResolved.session.currentModel;
+
+    const fetched = await fetchTranscriptFromSession(
+      sourceResolved.client,
+      sourceResolved.session.tabId,
+    );
+    if (fetched.ok && fetched.messages.length > 0) {
+      sourceMessages = fetched.messages;
+      convTitle = fetched.convTitle || convTitle;
+      currentModel = fetched.currentModel || currentModel;
+    } else if (
+      sourceResolved.session.sessionKey === activeSessionKey &&
+      remoteState &&
+      remoteState.messages.length > 0
+    ) {
+      sourceMessages = remoteState.messages;
+      convTitle = remoteState.convTitle || convTitle;
+    }
+
+    if (sourceMessages.length === 0) {
+      return {
+        ok: false,
+        error: 'La conversación origen no tiene mensajes todavía para trasladar.',
+      };
+    }
+
+    // 2) Compilar Markdown limpio
+    const { markdown, includedTurns } = buildChatHandoffMarkdown({
+      sourceSession: sourceResolved.session,
+      convTitle,
+      currentModel,
+      messages: sourceMessages,
+    });
+
+    if (includedTurns === 0) {
+      return {
+        ok: false,
+        error: 'No se encontraron mensajes útiles de usuario/Claude para trasladar.',
+      };
+    }
+
+    // 3) Determinar si conviene anteponer el protocolo CTM+ACP+SKILLS en el destino
+    const targetIsNewOrEmpty =
+      targetResolved.session.messageCount === 0 ||
+      !targetResolved.session.convId ||
+      /\/new(?:[/?#]|$)/i.test(targetResolved.session.url || '');
+    const prependProtocol =
+      typeof options?.includeProtocol === 'boolean'
+        ? options.includeProtocol
+        : targetIsNewOrEmpty;
+    const autoSend = options?.autoSend !== false;
+
+    const sendId = `xfer_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
+
+    const ackResult = await new Promise<{ ok: boolean; sent: boolean; error?: string }>(
+      (resolveAck) => {
+        const timer = setTimeout(() => {
+          pendingSendAcks.delete(sendId);
+          resolveAck({
+            ok: false,
+            sent: false,
+            error: 'Tiempo agotado inyectando el Markdown en la sesión destino.',
+          });
+        }, 12_000);
+
+        pendingSendAcks.set(sendId, {
+          timer,
+          resolve: (ackMsg) => {
+            resolveAck({
+              ok: Boolean(ackMsg.ok),
+              sent: Boolean(ackMsg.sent),
+              error: typeof ackMsg.error === 'string' && ackMsg.error ? ackMsg.error : undefined,
+            });
+          },
+        });
+
+        try {
+          targetResolved.client.ws.send(
+            JSON.stringify({
+              type: 'remote_send',
+              id: sendId,
+              targetTabId: targetResolved.session.tabId,
+              text: markdown,
+              mode: 'replace',
+              autoSend,
+              prependProtocol,
+            }),
+          );
+        } catch {
+          clearTimeout(timer);
+          pendingSendAcks.delete(sendId);
+          resolveAck({
+            ok: false,
+            sent: false,
+            error: 'No se pudo enviar el contexto al navegador destino.',
+          });
+        }
+      },
+    );
+
+    if (!ackResult.ok) {
+      return {
+        ok: false,
+        sourceSession: sourceResolved.session,
+        targetSession: targetResolved.session,
+        error: ackResult.error || 'No se pudo inyectar el chat en la sesión destino.',
+      };
+    }
+
+    // 4) Cambiar automáticamente la sesión activa al destino
+    selectClaudeSession(targetResolved.session.sessionKey);
+
+    return {
+      ok: true,
+      sourceSession: sourceResolved.session,
+      targetSession: targetResolved.session,
+      messageCount: includedTurns,
+      markdownLength: markdown.length,
+      autoSent: ackResult.sent,
+    };
+  }
+
+  function sanitizeModelOptions(raw: unknown): ClaudeModelOption[] {
+    if (!Array.isArray(raw)) return [];
+    const out: ClaudeModelOption[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+      const name = typeof obj.name === 'string' ? obj.name.trim() : id;
+      if (!id && !name) continue;
+      out.push({
+        id: id || name,
+        name: name || id,
+        description: typeof obj.description === 'string' ? obj.description.trim() : '',
+        selected: Boolean(obj.selected),
+        inSubmenu: Boolean(obj.inSubmenu),
+      });
+    }
+    return out;
+  }
+
+  function sanitizeEffortOptions(raw: unknown): ClaudeEffortOption[] {
+    if (!Array.isArray(raw)) return [];
+    const out: ClaudeEffortOption[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+      const name = typeof obj.name === 'string' ? obj.name.trim() : id;
+      if (!id && !name) continue;
+      out.push({
+        id: id || name,
+        name: name || id,
+        badge: typeof obj.badge === 'string' && obj.badge.trim() ? obj.badge.trim() : undefined,
+        selected: Boolean(obj.selected),
+      });
+    }
+    return out;
+  }
+
+  async function listClaudeModels(scope: 'all' | 'models' | 'efforts' = 'all'): Promise<{
+    ok: boolean;
+    currentModel?: string | null;
+    currentModelName?: string | null;
+    currentEffort?: string | null;
+    models?: ClaudeModelOption[];
+    efforts?: ClaudeEffortOption[];
+    lockedCount?: number;
+    error?: string;
+  }> {
+    if (wsClients.size === 0) {
+      claudeModels.loading = false;
+      claudeModels.error = 'Extensión de Chrome no conectada. Abre https://claude.ai primero.';
+      emit();
+      return { ok: false, error: claudeModels.error };
+    }
+
+    const id = `mdl_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
+    claudeModels.loading = true;
+    claudeModels.error = null;
+    emit();
+
+    return new Promise((resolvePromise) => {
+      const timer = setTimeout(() => {
+        pendingModelRequests.delete(id);
+        claudeModels.loading = false;
+        claudeModels.error = 'Tiempo agotado consultando modelos en claude.ai.';
+        emit();
+        resolvePromise({ ok: false, error: claudeModels.error });
+      }, 12_000);
+
+      pendingModelRequests.set(id, {
+        timer,
+        resolve: (msg) => {
+          claudeModels.loading = false;
+          if (!msg.ok) {
+            const err =
+              typeof msg.error === 'string' && msg.error
+                ? msg.error
+                : 'No se pudieron consultar los modelos en claude.ai.';
+            claudeModels.error = err;
+            emit();
+            resolvePromise({ ok: false, error: err });
+            return;
+          }
+          const models = sanitizeModelOptions(msg.models);
+          const efforts = sanitizeEffortOptions(msg.efforts);
+          claudeModels.currentModel =
+            typeof msg.currentModel === 'string' && msg.currentModel ? msg.currentModel : claudeModels.currentModel;
+          claudeModels.currentModelName =
+            typeof msg.currentModelName === 'string' && msg.currentModelName
+              ? msg.currentModelName
+              : claudeModels.currentModelName;
+          claudeModels.currentEffort =
+            typeof msg.currentEffort === 'string' && msg.currentEffort ? msg.currentEffort : claudeModels.currentEffort;
+          if (scope !== 'efforts') {
+            claudeModels.models = models;
+            claudeModels.lockedCount = typeof msg.lockedCount === 'number' ? msg.lockedCount : 0;
+          }
+          if (scope !== 'models') {
+            claudeModels.efforts = efforts;
+          }
+          claudeModels.error = null;
+          claudeModels.updatedAt = new Date().toISOString();
+          emit();
+          resolvePromise({
+            ok: true,
+            currentModel: claudeModels.currentModel,
+            currentModelName: claudeModels.currentModelName,
+            currentEffort: claudeModels.currentEffort,
+            models: claudeModels.models,
+            efforts: claudeModels.efforts,
+            lockedCount: claudeModels.lockedCount,
+          });
+        },
+      });
+
+      const sent = sendToTargetWs({ type: 'remote_list_models', id, scope });
+      if (!sent) {
+        clearTimeout(timer);
+        pendingModelRequests.delete(id);
+        claudeModels.loading = false;
+        claudeModels.error = 'No se pudo enviar la solicitud de modelos a Chrome.';
+        emit();
+        resolvePromise({ ok: false, error: claudeModels.error });
+      }
+    });
+  }
+
+  async function selectClaudeModel(params: {
+    modelId?: string;
+    modelName?: string;
+    effort?: string;
+  }): Promise<{
+    ok: boolean;
+    currentModel?: string | null;
+    currentModelName?: string | null;
+    currentEffort?: string | null;
+    selectedName?: string;
+    selectedEffort?: string;
+    error?: string;
+  }> {
+    if (wsClients.size === 0) {
+      return {
+        ok: false,
+        error: 'Extensión de Chrome no conectada. Abre https://claude.ai primero.',
+      };
+    }
+
+    const id = `msel_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
+    claudeModels.loading = true;
+    claudeModels.error = null;
+    emit();
+
+    return new Promise((resolvePromise) => {
+      const timer = setTimeout(() => {
+        pendingModelRequests.delete(id);
+        claudeModels.loading = false;
+        claudeModels.error = 'Tiempo agotado cambiando el modelo en claude.ai.';
+        emit();
+        resolvePromise({ ok: false, error: claudeModels.error });
+      }, 12_000);
+
+      pendingModelRequests.set(id, {
+        timer,
+        resolve: (msg) => {
+          claudeModels.loading = false;
+          if (!msg.ok) {
+            const err =
+              typeof msg.error === 'string' && msg.error
+                ? msg.error
+                : 'No se pudo cambiar el modelo en claude.ai.';
+            claudeModels.error = err;
+            emit();
+            resolvePromise({ ok: false, error: err });
+            return;
+          }
+          const currentModel =
+            typeof msg.currentModel === 'string' && msg.currentModel ? msg.currentModel : null;
+          const currentModelName =
+            typeof msg.currentModelName === 'string' && msg.currentModelName
+              ? msg.currentModelName
+              : null;
+          const currentEffort =
+            typeof msg.currentEffort === 'string' && msg.currentEffort ? msg.currentEffort : null;
+          const selectedName = typeof msg.selectedName === 'string' ? msg.selectedName : '';
+          const selectedEffort = typeof msg.selectedEffort === 'string' ? msg.selectedEffort : '';
+
+          if (currentModel) claudeModels.currentModel = currentModel;
+          if (currentModelName) claudeModels.currentModelName = currentModelName;
+          if (currentEffort) claudeModels.currentEffort = currentEffort;
+          if (params.modelId || selectedName) {
+            const targetId = (params.modelId || '').toLowerCase();
+            const targetName = (selectedName || currentModelName || '').toLowerCase();
+            claudeModels.models = claudeModels.models.map((m) => ({
+              ...m,
+              selected:
+                (targetId && m.id.toLowerCase() === targetId) ||
+                (targetName && m.name.toLowerCase() === targetName) ||
+                false,
+            }));
+          }
+          if (params.effort || selectedEffort) {
+            const effQ = (params.effort || selectedEffort || '').toLowerCase();
+            claudeModels.efforts = claudeModels.efforts.map((e) => ({
+              ...e,
+              selected:
+                e.id.toLowerCase() === effQ ||
+                e.name.toLowerCase() === effQ ||
+                (selectedEffort && e.name.toLowerCase() === selectedEffort.toLowerCase()) ||
+                false,
+            }));
+          }
+          claudeModels.error = null;
+          claudeModels.updatedAt = new Date().toISOString();
+          emit();
+
+          resolvePromise({
+            ok: true,
+            currentModel,
+            currentModelName,
+            currentEffort,
+            selectedName,
+            selectedEffort,
+          });
+        },
+      });
+
+      const sent = sendToTargetWs({
+        type: 'remote_select_model',
+        id,
+        modelId: params.modelId ?? '',
+        modelName: params.modelName ?? '',
+        effort: params.effort ?? '',
+      });
+      if (!sent) {
+        clearTimeout(timer);
+        pendingModelRequests.delete(id);
+        claudeModels.loading = false;
+        claudeModels.error = 'No se pudo enviar la selección de modelo a Chrome.';
+        emit();
+        resolvePromise({ ok: false, error: claudeModels.error });
+      }
+    });
+  }
+
   function sendRemoteDockAction(
     action: 'approve' | 'reject' | 'pause' | 'reset' | 'resume',
     itemId?: string,
   ): boolean {
-    return broadcastWs({
+    return sendToTargetWs({
       type: 'remote_dock_action',
       action,
       itemId: itemId ?? null,
@@ -899,6 +1840,17 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
     websocket: {
       open(ws) {
         wsClients.add(ws);
+        browserClients.set(ws, {
+          ws,
+          connId: ws.data.connId,
+          browserIndex: ws.data.browserIndex,
+          clientId: ws.data.connId,
+          browserBaseLabel: 'Chrome',
+          activeTabId: null,
+          tabs: [],
+          lastState: null,
+          updatedAt: new Date().toISOString(),
+        });
         lastExtensionSeenAt = new Date().toISOString();
         if (isExtensionOrigin(ws.data.origin)) {
           pairedOrigin = ws.data.origin;
@@ -944,13 +1896,86 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
         if (msg.type === 'remote_claude_state') {
           const parsed = sanitizeRemoteState(msg.state);
           if (parsed) {
-            applyRemoteState(parsed);
+            const rawState =
+              msg.state && typeof msg.state === 'object'
+                ? (msg.state as Record<string, unknown>)
+                : {};
+            const client = browserClients.get(ws);
+            if (client) {
+              const incomingClientId =
+                typeof rawState.clientId === 'string' && rawState.clientId.trim()
+                  ? rawState.clientId.trim()
+                  : client.clientId;
+              const prevClientId = client.clientId;
+              client.clientId = incomingClientId;
+              if (
+                prevClientId !== incomingClientId &&
+                activeSessionKey &&
+                activeSessionKey.startsWith(`${prevClientId}:`)
+              ) {
+                activeSessionKey = `${incomingClientId}:${activeSessionKey.slice(prevClientId.length + 1)}`;
+              }
+              if (typeof rawState.browserLabel === 'string' && rawState.browserLabel.trim()) {
+                client.browserBaseLabel = rawState.browserLabel.trim();
+              }
+              const activeTabId =
+                typeof rawState.activeTabId === 'number' && Number.isFinite(rawState.activeTabId)
+                  ? rawState.activeTabId
+                  : null;
+              client.activeTabId = activeTabId;
+              client.tabs = sanitizeBrowserTabs(rawState.tabs);
+              client.lastState = parsed;
+              client.updatedAt = new Date().toISOString();
+
+              const stateSessionKey = `${client.clientId}:${activeTabId ?? 0}`;
+              const allSessions = buildClaudeSessions();
+              const activeStillExists =
+                Boolean(activeSessionKey) &&
+                allSessions.some((s) => s.sessionKey === activeSessionKey);
+
+              if (!activeSessionKey || !activeStillExists) {
+                activeSessionKey = stateSessionKey;
+              }
+
+              // Solo actualiza remoteState si corresponde a la sesión activa seleccionada
+              if (
+                activeSessionKey === stateSessionKey ||
+                (activeTabId === null && activeSessionKey.startsWith(`${client.clientId}:`))
+              ) {
+                applyRemoteState(parsed);
+              } else {
+                emit();
+              }
+            } else {
+              applyRemoteState(parsed);
+            }
+          }
+          return;
+        }
+
+        if (
+          msg.type === 'remote_models_result' ||
+          msg.type === 'remote_model_select_ack' ||
+          msg.type === 'remote_transcript_result'
+        ) {
+          const id = typeof msg.id === 'string' ? msg.id : '';
+          const pending = pendingModelRequests.get(id);
+          if (pending) {
+            clearTimeout(pending.timer);
+            pendingModelRequests.delete(id);
+            pending.resolve(msg);
           }
           return;
         }
 
         if (msg.type === 'remote_send_ack') {
           const id = typeof msg.id === 'string' ? msg.id : '';
+          const pendingAck = pendingSendAcks.get(id);
+          if (pendingAck) {
+            clearTimeout(pendingAck.timer);
+            pendingSendAcks.delete(id);
+            pendingAck.resolve(msg);
+          }
           const entry = pendingOutgoing.find((item) => item.id === id);
           if (entry) {
             if (msg.ok && msg.sent) {
@@ -968,15 +1993,33 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
         }
       },
       close(ws) {
+        const closedClient = browserClients.get(ws);
         wsClients.delete(ws);
-        if (wsClients.size === 0 && remoteState) {
-          remoteState = {
-            ...remoteState,
-            connected: false,
-            claudeReady: false,
-            streaming: false,
-            updatedAt: new Date().toISOString(),
-          };
+        browserClients.delete(ws);
+
+        if (wsClients.size === 0) {
+          activeSessionKey = null;
+          if (remoteState) {
+            remoteState = {
+              ...remoteState,
+              connected: false,
+              claudeReady: false,
+              streaming: false,
+              updatedAt: new Date().toISOString(),
+            };
+          }
+        } else if (
+          closedClient &&
+          activeSessionKey &&
+          activeSessionKey.startsWith(`${closedClient.clientId}:`)
+        ) {
+          const remaining = buildClaudeSessions();
+          const next = remaining.find((s) => s.claudeReady) ?? remaining[0] ?? null;
+          if (next) {
+            selectClaudeSession(next.sessionKey);
+            return;
+          }
+          activeSessionKey = null;
         }
         emit();
       },
@@ -1011,8 +2054,12 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
             401,
           );
         }
+        const connId = `conn_${randomBytes(4).toString('hex')}`;
+        const browserIndex = nextBrowserIndex++;
         const upgraded = srv.upgrade(req, {
           data: {
+            connId,
+            browserIndex,
             origin,
             connectedAt: new Date().toISOString(),
           },
@@ -1028,6 +2075,7 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
         }
 
         const acpSnap = acpAgent.getSnapshot();
+        const healthSkills = skillsManager.getHealthSkills();
         const payload: HealthResponse = {
           ok: true,
           app: APP_NAME,
@@ -1049,6 +2097,8 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
           acpAgentName: acpSnap.agentName || acpSnap.availablePresets[0] || null,
           acpModel: acpSnap.currentModel || null,
           acpPresets: acpSnap.availablePresets,
+          skillsInjectEnabled: healthSkills.injectInPrompt,
+          skills: healthSkills.skills,
         };
         return jsonResponse(payload, origin, 200);
       }
@@ -1297,6 +2347,161 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
         return jsonResponse(result, origin, result.ok ? 200 : 200);
       }
 
+      if (req.method === 'GET' && url.pathname === '/api/sessions') {
+        return jsonResponse(
+          {
+            ok: true,
+            activeSessionKey,
+            sessions: buildClaudeSessions(),
+          },
+          origin,
+          200,
+        );
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/sessions/select') {
+        let body: { sessionKey?: string };
+        try {
+          body = (await req.json()) as { sessionKey?: string };
+        } catch {
+          return jsonResponse({ ok: false, error: 'Cuerpo JSON inválido.' }, origin, 400);
+        }
+        const key = typeof body.sessionKey === 'string' ? body.sessionKey.trim() : '';
+        if (!key) {
+          return jsonResponse({ ok: false, error: 'El campo "sessionKey" es obligatorio.' }, origin, 400);
+        }
+        const res = selectClaudeSession(key);
+        return jsonResponse(res, origin, res.ok ? 200 : 404);
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/sessions/transfer') {
+        let body: {
+          targetSessionKey?: string;
+          sourceSessionKey?: string;
+          autoSend?: boolean;
+          includeProtocol?: boolean;
+        };
+        try {
+          body = (await req.json()) as {
+            targetSessionKey?: string;
+            sourceSessionKey?: string;
+            autoSend?: boolean;
+            includeProtocol?: boolean;
+          };
+        } catch {
+          return jsonResponse({ ok: false, error: 'Cuerpo JSON inválido.' }, origin, 400);
+        }
+        const targetKey =
+          typeof body.targetSessionKey === 'string' ? body.targetSessionKey.trim() : '';
+        if (!targetKey) {
+          return jsonResponse(
+            { ok: false, error: 'El campo "targetSessionKey" es obligatorio.' },
+            origin,
+            400,
+          );
+        }
+        const res = await transferChatToSession(targetKey, {
+          sourceSessionKey:
+            typeof body.sourceSessionKey === 'string' ? body.sourceSessionKey : undefined,
+          autoSend: typeof body.autoSend === 'boolean' ? body.autoSend : undefined,
+          includeProtocol:
+            typeof body.includeProtocol === 'boolean' ? body.includeProtocol : undefined,
+        });
+        return jsonResponse(res, origin, res.ok ? 200 : 400);
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/claude/models') {
+        const res = await listClaudeModels();
+        return jsonResponse(res, origin, res.ok ? 200 : 503);
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/claude/model') {
+        let body: { modelId?: string; modelName?: string; effort?: string };
+        try {
+          body = (await req.json()) as { modelId?: string; modelName?: string; effort?: string };
+        } catch {
+          return jsonResponse({ ok: false, error: 'Cuerpo JSON inválido.' }, origin, 400);
+        }
+        const res = await selectClaudeModel(body);
+        return jsonResponse(res, origin, res.ok ? 200 : 400);
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/skills') {
+        return jsonResponse({ ok: true, ...skillsManager.getSnapshot() }, origin, 200);
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/skills/read') {
+        let body: { name?: string };
+        try {
+          body = (await req.json()) as { name?: string };
+        } catch {
+          return jsonResponse({ ok: false, error: 'Cuerpo JSON inválido.' }, origin, 400);
+        }
+        const name = typeof body.name === 'string' ? body.name.trim() : '';
+        if (!name) {
+          return jsonResponse({ ok: false, error: 'El campo "name" es obligatorio.' }, origin, 400);
+        }
+        const result = skillsManager.readSkill(name);
+        return jsonResponse(result, origin, result.ok ? 200 : 404);
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/skills/install') {
+        let body: { source?: string; scope?: 'claudia' | 'project'; skillFilter?: string };
+        try {
+          body = (await req.json()) as {
+            source?: string;
+            scope?: 'claudia' | 'project';
+            skillFilter?: string;
+          };
+        } catch {
+          return jsonResponse({ ok: false, error: 'Cuerpo JSON inválido.' }, origin, 400);
+        }
+        const source = typeof body.source === 'string' ? body.source.trim() : '';
+        if (!source) {
+          return jsonResponse({ ok: false, error: 'El campo "source" es obligatorio.' }, origin, 400);
+        }
+        const result = await skillsManager.install(source, {
+          scope: body.scope === 'project' ? 'project' : 'claudia',
+          skillFilter: typeof body.skillFilter === 'string' ? body.skillFilter : undefined,
+        });
+        return jsonResponse(result, origin, result.ok ? 200 : 400);
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/skills/toggle') {
+        let body: { name?: string; enabled?: boolean; injectInPrompt?: boolean };
+        try {
+          body = (await req.json()) as { name?: string; enabled?: boolean; injectInPrompt?: boolean };
+        } catch {
+          return jsonResponse({ ok: false, error: 'Cuerpo JSON inválido.' }, origin, 400);
+        }
+        if (typeof body.injectInPrompt === 'boolean') {
+          skillsManager.setInjectInPrompt(body.injectInPrompt);
+        }
+        if (typeof body.name === 'string' && body.name.trim()) {
+          const res =
+            typeof body.enabled === 'boolean'
+              ? skillsManager.setSkillEnabled(body.name, body.enabled)
+              : skillsManager.toggleSkillEnabled(body.name);
+          return jsonResponse({ ...res, snapshot: skillsManager.getSnapshot() }, origin, res.ok ? 200 : 404);
+        }
+        return jsonResponse({ ok: true, snapshot: skillsManager.getSnapshot() }, origin, 200);
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/skills/remove') {
+        let body: { name?: string };
+        try {
+          body = (await req.json()) as { name?: string };
+        } catch {
+          return jsonResponse({ ok: false, error: 'Cuerpo JSON inválido.' }, origin, 400);
+        }
+        const name = typeof body.name === 'string' ? body.name.trim() : '';
+        if (!name) {
+          return jsonResponse({ ok: false, error: 'El campo "name" es obligatorio.' }, origin, 400);
+        }
+        const res = skillsManager.remove(name);
+        return jsonResponse({ ...res, snapshot: skillsManager.getSnapshot() }, origin, res.ok ? 200 : 400);
+      }
+
       if (req.method === 'POST' && url.pathname === '/api/execute') {
         let body: ExecuteRequest;
         try {
@@ -1326,6 +2531,7 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
   return {
     server,
     acp: acpAgent,
+    skills: skillsManager,
     getSnapshot,
     subscribe(listener) {
       listeners.add(listener);
@@ -1347,6 +2553,10 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
     },
     sendRemoteMessage,
     sendRemotePrompt,
+    listClaudeModels,
+    selectClaudeModel,
+    selectClaudeSession,
+    transferChatToSession,
     sendRemoteDockAction,
     requestRemoteSync,
     clearRemoteOutgoing() {
@@ -1384,6 +2594,16 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
         entry.resolveDecision(false, 'Servidor detenido por el usuario.');
       }
       pendingMap.clear();
+      for (const pending of pendingModelRequests.values()) {
+        clearTimeout(pending.timer);
+        pending.resolve({ ok: false, error: 'Servidor detenido por el usuario.' });
+      }
+      pendingModelRequests.clear();
+      for (const pending of pendingSendAcks.values()) {
+        clearTimeout(pending.timer);
+        pending.resolve({ ok: false, sent: false, error: 'Servidor detenido por el usuario.' });
+      }
+      pendingSendAcks.clear();
       for (const ws of Array.from(wsClients)) {
         try {
           ws.close();

@@ -58,7 +58,16 @@ const LOGO_WIDE = [
 
 const CONFIG_OPTIONS: Array<{
   key: string;
-  action: 'mcp' | 'agent' | 'logs' | 'install' | 'toggle_auto';
+  action:
+    | 'mcp'
+    | 'agent'
+    | 'skills'
+    | 'logs'
+    | 'install'
+    | 'toggle_auto'
+    | 'claude_model'
+    | 'claude_effort'
+    | 'claude_sessions';
   title: string;
   subtitle: string;
   tag: string;
@@ -79,24 +88,52 @@ const CONFIG_OPTIONS: Array<{
   },
   {
     key: '3',
+    action: 'skills',
+    title: 'Configurar Skills',
+    subtitle: 'Instala skills (ruta local, owner/repo o URL) y agrega la etiqueta <skills> al prompt inicial',
+    tag: 'skills',
+  },
+  {
+    key: '4',
     action: 'logs',
     title: 'Panel Log Listening',
     subtitle: 'Monitor clásico del servidor local, historial completo de comandos y salidas',
     tag: 'log',
   },
   {
-    key: '4',
+    key: '5',
     action: 'install',
     title: 'Instalar / actualizar extensión Chrome',
     subtitle: 'Extrae la extensión embebida, copia la ruta y muestra la guía paso a paso',
     tag: 'ext',
   },
   {
-    key: '5',
+    key: '6',
     action: 'toggle_auto',
     title: 'Auto Approve CLI (Claude)',
     subtitle: 'Elige None, Always (sesión), 10 min, 30 min o 1h para ejecutar sin pausar',
     tag: 'auto',
+  },
+  {
+    key: '7',
+    action: 'claude_model',
+    title: 'Modelo (Claude Web)',
+    subtitle: 'Consulta y cambia el modelo activo en claude.ai (Sonnet, Haiku, Más modelos...)',
+    tag: 'model',
+  },
+  {
+    key: '8',
+    action: 'claude_effort',
+    title: 'Esfuerzo (Claude Web)',
+    subtitle: 'Consulta y cambia el nivel de esfuerzo en claude.ai (Bajo, Medio, Alto, Extra, Máx)',
+    tag: 'effort',
+  },
+  {
+    key: '9',
+    action: 'claude_sessions',
+    title: 'Sesiones / Ventanas (Claude Web)',
+    subtitle: 'Elige entre varias ventanas/navegadores/pestañas de Claude y traslada chats como .md',
+    tag: 'tabs',
   },
 ];
 
@@ -105,11 +142,16 @@ const SLASH_COMMANDS: Array<{
   aliases?: string[];
   description: string;
 }> = [
-  { command: '/config', aliases: ['/menu'], description: 'Abrir menú de configuración (MCP, ACP, LOG)' },
+  { command: '/config', aliases: ['/menu'], description: 'Abrir menú de configuración (MCP, ACP, Skills, LOG)' },
+  { command: '/sessions', aliases: ['/sesiones', '/tabs', '/ventanas', '/switch'], description: 'Elegir ventana/navegador/pestaña de Claude y trasladar chat (.md)' },
+  { command: '/transfer', aliases: ['/trasladar', '/migrar', '/handoff'], description: 'Recopilar chat actual en .md e inyectarlo en otra sesión de Claude' },
+  { command: '/model', aliases: ['/modelo', '/models'], description: 'Consultar o cambiar el modelo de Claude Web' },
+  { command: '/esfuerzo', aliases: ['/effort'], description: 'Consultar o cambiar el esfuerzo (Bajo, Medio, Alto, Extra, Máx)' },
+  { command: '/skills', aliases: ['/skill'], description: 'Instalar y gestionar skills (<skills> en el prompt inicial)' },
   { command: '/log', aliases: ['/logs'], description: 'Cambiar al panel de Log Listening' },
   { command: '/extencion', aliases: ['/extension', '/ext', '/install'], description: 'Extraer extensión y abrir guía paso a paso' },
   { command: '/help', description: 'Mostrar ayuda y atajos disponibles' },
-  { command: '/prompt', description: 'Enviar protocolo [CTM:RUN] + [CTM:DELEGATE] a Claude' },
+  { command: '/prompt', description: 'Enviar protocolo [CTM:RUN] + [CTM:DELEGATE] + <skills> a Claude' },
   { command: '/auto', description: 'Alternar modo AUTO / CONFIRMAR' },
   { command: '/sync', description: 'Forzar sincronización con la pestaña de Claude' },
   { command: '/clear', description: 'Limpiar la vista local del chat' },
@@ -198,6 +240,8 @@ function isAutoCommandResultMessage(text: string): boolean {
     /^Comando agot[oó] el tiempo l[ií]mite/i.test(trimmed) ||
     /^Resultados del lote\b/i.test(trimmed) ||
     /^Resultado del agente delegado\b/i.test(trimmed) ||
+    /^Skill cargada:/i.test(trimmed) ||
+    /^No se pudo cargar la skill\b/i.test(trimmed) ||
     /^El usuario rechaz[oó] ejecutar este comando/i.test(trimmed)
   );
 }
@@ -236,17 +280,18 @@ function stripCtmRunBlocks(text: string): {
   hasCtmBlock: boolean;
   streamingCtmBlock: boolean;
 } {
-  const hasCtmBlock = /\[CTM:(?:RUN|DELEGATE)/i.test(text);
+  const hasCtmBlock = /\[CTM:(?:RUN|DELEGATE|SKILL)/i.test(text);
   if (!hasCtmBlock) {
     return { cleaned: text.trim(), hasCtmBlock: false, streamingCtmBlock: false };
   }
 
-  // 1) Elimina bloques completos [CTM:RUN...] ... [/CTM:RUN] y [CTM:DELEGATE...] ... [/CTM:DELEGATE]
+  // 1) Elimina bloques completos [CTM:RUN], [CTM:DELEGATE] y [CTM:SKILL]
   let cleaned = text.replace(/\[CTM:RUN[^\]]*\][\s\S]*?\[\/CTM:RUN\]/gi, '');
   cleaned = cleaned.replace(/\[CTM:DELEGATE[^\]]*\][\s\S]*?\[\/CTM:DELEGATE\]/gi, '');
+  cleaned = cleaned.replace(/\[CTM:SKILL[^\]]*\][\s\S]*?\[\/CTM:SKILL\]/gi, '');
   // 2) Detecta y oculta bloques abiertos aún en streaming
-  const streamingCtmBlock = /\[CTM:(?:RUN|DELEGATE)/i.test(cleaned);
-  cleaned = cleaned.replace(/\[CTM:(?:RUN|DELEGATE)[^\]]*\][\s\S]*$/gi, '');
+  const streamingCtmBlock = /\[CTM:(?:RUN|DELEGATE|SKILL)/i.test(cleaned);
+  cleaned = cleaned.replace(/\[CTM:(?:RUN|DELEGATE|SKILL)[^\]]*\][\s\S]*$/gi, '');
   // 3) Oculta bloques de código inline "# [CTM:RUN]"
   cleaned = cleaned.replace(/```[^\n]*\n\s*#\s*\[CTM:RUN[^\]]*\][\s\S]*?(?:```|$)/gi, '');
   cleaned = cleaned.replace(/\n{3,}/g, '\n\n').trim();
@@ -276,12 +321,14 @@ function buildRemoteTranscriptLines(
         continue;
       }
 
-      // Si es el primer mensaje enviado con el protocolo CTM+ACP antepuesto, mostramos limpio solo el mensaje del usuario
+      // Si es el primer mensaje enviado con el protocolo CTM+ACP(+SKILLS) antepuesto, mostramos limpio solo el mensaje del usuario
       const autoProtoMarker = 'Primera instrucción del usuario (actúa directamente siguiendo el protocolo anterior, sin repetir las reglas):';
       let displayHumanText = msg.text;
       let hasAutoProtoTag = false;
+      let hasAutoSkillsTag = false;
       const markerIdx = msg.text.indexOf(autoProtoMarker);
       if (markerIdx >= 0) {
+        hasAutoSkillsTag = msg.text.slice(0, markerIdx).includes('<skills>');
         displayHumanText = msg.text.slice(markerIdx + autoProtoMarker.length).trim();
         hasAutoProtoTag = true;
       }
@@ -291,7 +338,10 @@ function buildRemoteTranscriptLines(
         pushLine({
           prefix: '┃ ',
           prefixColor: THEME.accent,
-          text: idx === 0 && hasAutoProtoTag ? `[CTM+ACP] ${line}` : line,
+          text:
+            idx === 0 && hasAutoProtoTag
+              ? `${hasAutoSkillsTag ? '[CTM+ACP+SKILLS]' : '[CTM+ACP]'} ${line}`
+              : line,
           color: THEME.text,
           bold: idx === 0,
         });
@@ -428,6 +478,18 @@ export function ClaudToMachineApp({
   const [acpAutoPickerOpen, setAcpAutoPickerOpen] = useState<boolean>(false);
   const [acpAutoIndex, setAcpAutoIndex] = useState<number>(0);
   const [cliAutoPickerOpen, setCliAutoPickerOpen] = useState<boolean>(false);
+  const [skillIndex, setSkillIndex] = useState<number>(0);
+  const [skillInstallOpen, setSkillInstallOpen] = useState<boolean>(false);
+  const [skillInstallInput, setSkillInstallInput] = useState<string>('');
+  const [skillInstallScope, setSkillInstallScope] = useState<'claudia' | 'project'>('claudia');
+  const [skillInstalling, setSkillInstalling] = useState<boolean>(false);
+  const [modelPickerOpen, setModelPickerOpen] = useState<boolean>(false);
+  const [effortPickerOpen, setEffortPickerOpen] = useState<boolean>(false);
+  const [sessionPickerMode, setSessionPickerMode] = useState<null | 'select' | 'transfer'>(null);
+  const [sessionPickerIndex, setSessionPickerIndex] = useState<number>(0);
+  const [sessionTransferring, setSessionTransferring] = useState<boolean>(false);
+  const [modelPickerIndex, setModelPickerIndex] = useState<number>(0);
+  const [effortPickerIndex, setEffortPickerIndex] = useState<number>(0);
   const [cliAutoIndex, setCliAutoIndex] = useState<number>(0);
 
   useEffect(() => {
@@ -501,6 +563,9 @@ export function ClaudToMachineApp({
   const openMode = (next: TuiMode) => {
     setMode(next);
     setHelpOpen(false);
+    setModelPickerOpen(false);
+    setEffortPickerOpen(false);
+    setSessionPickerMode(null);
     if (next === 'install') {
       if (!extensionGuide) {
         triggerInstallExtension();
@@ -538,10 +603,17 @@ export function ClaudToMachineApp({
       setNotice('Configuración ACP · usa ↑/↓ + Enter · Esc vuelve a /config');
       return;
     }
+    if (next === 'skills') {
+      controller.skills.reload();
+      setSkillInstallOpen(false);
+      setSkillInstallInput('');
+      setNotice('Skills · Enter activa/desactiva · [i] instalar · [p] <skills> en prompt · Esc vuelve');
+      return;
+    }
     if (next === 'config') {
       setCliAutoPickerOpen(false);
     }
-    setNotice('Configuración · elige MCP, ACP, LOG o Auto Approve CLI (Esc vuelve al chat)');
+    setNotice('Configuración · elige MCP, ACP, Skills, LOG o Auto Approve CLI (Esc vuelve al chat)');
   };
 
   useEffect(() => {
@@ -633,6 +705,222 @@ export function ClaudToMachineApp({
         openMode('install');
         return;
       }
+      if (
+        cmd === '/sessions' ||
+        cmd === '/sesiones' ||
+        cmd === '/session' ||
+        cmd === '/tabs' ||
+        cmd === '/ventanas' ||
+        cmd === '/switch'
+      ) {
+        setHelpOpen(false);
+        setModelPickerOpen(false);
+        setEffortPickerOpen(false);
+        controller.requestRemoteSync();
+        const sessions = snapshot.claudeSessions;
+        const activeIdx = sessions.findIndex((s) => s.sessionKey === snapshot.activeSessionKey);
+        setSessionPickerIndex(activeIdx >= 0 ? activeIdx : 0);
+        setSessionPickerMode('select');
+        setNotice(
+          sessions.length > 0
+            ? `${sessions.length} sesión(es) de Claude · Enter cambiar · t trasladar chat (.md)`
+            : 'Buscando ventanas/navegadores con claude.ai...',
+        );
+        return;
+      }
+      if (
+        cmd === '/transfer' ||
+        cmd === '/trasladar' ||
+        cmd === '/migrar' ||
+        cmd === '/handoff'
+      ) {
+        setHelpOpen(false);
+        setModelPickerOpen(false);
+        setEffortPickerOpen(false);
+        controller.requestRemoteSync();
+        const sessions = snapshot.claudeSessions;
+        const otherIdx = sessions.findIndex((s) => s.sessionKey !== snapshot.activeSessionKey);
+        setSessionPickerIndex(otherIdx >= 0 ? otherIdx : 0);
+        setSessionPickerMode('transfer');
+        setNotice(
+          sessions.length > 1
+            ? 'Elige la sesión/ventana destino para inyectar el resumen .md (Enter enviar · p solo pegar)'
+            : 'Abre otra pestaña, ventana o navegador con claude.ai y pulsa r para recargar',
+        );
+        return;
+      }
+      if (cmd === '/esfuerzo' || cmd === '/effort') {
+        const rest = trimmed.slice(cmdRaw!.length).trim();
+        setHelpOpen(false);
+        setModelPickerOpen(false);
+
+        if (!rest) {
+          setEffortPickerOpen(true);
+          setNotice('Consultando niveles de esfuerzo en claude.ai...');
+          void controller.listClaudeModels('efforts').then((res) => {
+            if (!res.ok) {
+              setNotice(res.error || 'No se pudo consultar el esfuerzo en claude.ai');
+              return;
+            }
+            const efforts = res.efforts ?? [];
+            const activeE = efforts.findIndex((e) => e.selected);
+            setEffortPickerIndex(activeE >= 0 ? activeE : 0);
+            if (efforts.length === 0) {
+              setNotice('El modelo actual no mostró opciones de esfuerzo en claude.ai');
+            } else {
+              setNotice(
+                `Esfuerzo actual: ${res.currentEffort || 'desconocido'} · ↑/↓ elegir · Enter aplicar`,
+              );
+            }
+          });
+          return;
+        }
+
+        setNotice(`Cambiando esfuerzo a "${rest}" en claude.ai...`);
+        void controller.selectClaudeModel({ effort: rest }).then((res) => {
+          setNotice(
+            res.ok
+              ? `✓ Esfuerzo actualizado: ${res.currentModel || res.selectedEffort || rest}`
+              : `Error: ${res.error || 'No se pudo cambiar el esfuerzo'}`,
+          );
+        });
+        return;
+      }
+      if (cmd === '/model' || cmd === '/modelo' || cmd === '/models') {
+        const rest = trimmed.slice(cmdRaw!.length).trim();
+        setHelpOpen(false);
+        setEffortPickerOpen(false);
+
+        if (!rest) {
+          setModelPickerOpen(true);
+          setNotice('Consultando modelos disponibles en claude.ai...');
+          void controller.listClaudeModels('models').then((res) => {
+            if (!res.ok) {
+              setNotice(res.error || 'No se pudieron consultar los modelos en claude.ai');
+              return;
+            }
+            const models = res.models ?? [];
+            const activeM = models.findIndex((m) => m.selected);
+            setModelPickerIndex(activeM >= 0 ? activeM : 0);
+            setNotice(
+              `Modelo actual: ${res.currentModel || 'desconocido'} · ↑/↓ elegir · Enter aplicar`,
+            );
+          });
+          return;
+        }
+
+        const effortPrefixMatch = rest.match(/^(?:esfuerzo|effort)\s+(.+)$/i);
+        const pureEffortMatch = /^(?:bajo|low|medio|medium|alto|high|extra|xhigh|m[aá]x|m[aá]ximo)$/i.test(
+          rest,
+        );
+
+        if (effortPrefixMatch || pureEffortMatch) {
+          const effTarget = (effortPrefixMatch ? effortPrefixMatch[1] : rest).trim();
+          setNotice(`Cambiando esfuerzo a "${effTarget}" en claude.ai...`);
+          void controller.selectClaudeModel({ effort: effTarget }).then((res) => {
+            setNotice(
+              res.ok
+                ? `✓ Esfuerzo actualizado: ${res.currentModel || res.selectedEffort || effTarget}`
+                : `Error: ${res.error || 'No se pudo cambiar el esfuerzo'}`,
+            );
+          });
+          return;
+        }
+
+        setNotice(`Cambiando modelo a "${rest}" en claude.ai...`);
+        void controller.selectClaudeModel({ modelName: rest }).then((res) => {
+          setNotice(
+            res.ok
+              ? `✓ Modelo activo: ${res.currentModel || res.selectedName || rest}`
+              : `Error: ${res.error || 'No se pudo cambiar el modelo'}`,
+          );
+        });
+        return;
+      }
+      if (cmd === '/skills' || cmd === '/skill') {
+        const rest = trimmed.slice(cmdRaw!.length).trim();
+        if (!rest) {
+          openMode('skills');
+          return;
+        }
+        const parts = rest.split(/\s+/);
+        const sub = (parts[0] || '').toLowerCase();
+        const subRest = rest.slice(parts[0]!.length).trim();
+
+        if (sub === 'on') {
+          controller.skills.setInjectInPrompt(true);
+          setNotice('Etiqueta <skills> activada en el prompt de inicio de contexto');
+          return;
+        }
+        if (sub === 'off') {
+          controller.skills.setInjectInPrompt(false);
+          setNotice('Etiqueta <skills> desactivada en el prompt de inicio');
+          return;
+        }
+        if (sub === 'reload' || sub === 'refresh') {
+          const snap = controller.skills.reload();
+          setNotice(`Skills recargadas: ${snap.enabledCount}/${snap.skills.length} activas`);
+          return;
+        }
+        if (sub === 'remove' || sub === 'rm' || sub === 'delete' || sub === 'uninstall') {
+          if (!subRest) {
+            setNotice('Uso: /skills remove <nombre>');
+            return;
+          }
+          const res = controller.skills.remove(subRest);
+          setNotice(
+            res.ok
+              ? `Skill eliminada: ${res.removed?.name || subRest}`
+              : res.error || 'No se pudo eliminar la skill',
+          );
+          return;
+        }
+        if (sub === 'init' || sub === 'new') {
+          if (!subRest) {
+            setNotice('Uso: /skills init <nombre> [--project]');
+            return;
+          }
+          const isProj = /(?:^|\s)--project\b/i.test(subRest);
+          const nameOnly = subRest.replace(/(?:^|\s)--project\b/gi, '').trim();
+          const res = controller.skills.initSkill(nameOnly, {
+            scope: isProj ? 'project' : 'claudia',
+          });
+          setNotice(
+            res.ok
+              ? `Skill creada: ${res.installed[0]?.name} (${res.installed[0]?.filePath})`
+              : res.error || 'No se pudo crear la skill',
+          );
+          return;
+        }
+
+        // /skills install <source> | /skills add <source> | /skills <source>
+        const rawInstallSource =
+          sub === 'install' || sub === 'add' ? subRest : rest;
+        const isProj = /(?:^|\s)--project\b/i.test(rawInstallSource);
+        const cleanSource = rawInstallSource.replace(/(?:^|\s)--project\b/gi, '').trim();
+        if (!cleanSource) {
+          openMode('skills');
+          return;
+        }
+        setSkillInstalling(true);
+        setNotice(`Instalando skill desde ${truncateLine(cleanSource, 42)}...`);
+        void controller.skills
+          .install(cleanSource, { scope: isProj ? 'project' : 'claudia' })
+          .then((res) => {
+            if (res.ok) {
+              const names = res.installed.map((s) => s.name).join(', ');
+              setNotice(
+                `Skill instalada (${res.installed.length}): ${truncateLine(names, 42)} · usa /prompt para actualizar el chat`,
+              );
+            } else {
+              setNotice(`Error al instalar skill: ${res.error || 'fallo desconocido'}`);
+            }
+          })
+          .finally(() => {
+            setSkillInstalling(false);
+          });
+        return;
+      }
       if (cmd === '/mcp') {
         openMode('mcp');
         return;
@@ -672,7 +960,15 @@ export function ClaudToMachineApp({
       if (cmd === '/prompt') {
         const res = controller.sendRemotePrompt();
         if (res.ok) setAwaitingReplyBaseCount(assistantMsgCount);
-        setNotice(res.ok ? 'Protocolo [CTM:RUN] + [CTM:DELEGATE] enviado' : res.error || 'Error al enviar protocolo');
+        const skillsSuffix =
+          snapshot.skills.injectInPrompt && snapshot.skills.enabledCount > 0
+            ? ` + <skills>(${snapshot.skills.enabledCount})`
+            : '';
+        setNotice(
+          res.ok
+            ? `Protocolo [CTM:RUN] + [CTM:DELEGATE]${skillsSuffix} enviado`
+            : res.error || 'Error al enviar protocolo',
+        );
         return;
       }
       if (cmd === '/sync') {
@@ -815,7 +1111,10 @@ export function ClaudToMachineApp({
 
   useEffect(() => {
     const animateNow =
-      (mode === 'remote' && Boolean(remoteLoadingState)) || (mode === 'agent' && acpIsBusy);
+      (mode === 'remote' &&
+        (Boolean(remoteLoadingState) || snapshot.claudeModels.loading || sessionTransferring)) ||
+      (mode === 'agent' && acpIsBusy) ||
+      skillInstalling;
     if (!animateNow) {
       setLoadingStartedAt(null);
       return;
@@ -825,7 +1124,14 @@ export function ClaudToMachineApp({
       setAnimTick((prev) => (prev + 1) % 10_000);
     }, 85);
     return () => clearInterval(timer);
-  }, [mode, remoteLoadingState, acpIsBusy]);
+  }, [
+    mode,
+    remoteLoadingState,
+    snapshot.claudeModels.loading,
+    sessionTransferring,
+    acpIsBusy,
+    skillInstalling,
+  ]);
 
   // Refresco del contador regresivo cuando CLI, MCP o ACP Auto Approve tiene temporizador (10m / 30m / 1h)
   useEffect(() => {
@@ -879,7 +1185,31 @@ export function ClaudToMachineApp({
 
   const visibleSlashCount = Math.min(6, filteredSlashCommands.length);
   const slashPopupRows = isSlashMenuOpen && visibleSlashCount > 0 ? visibleSlashCount + 2 : 0;
-  const helpCardRows = helpOpen && !isSlashMenuOpen ? 10 : 0;
+  const visibleModelCount = Math.min(6, Math.max(1, snapshot.claudeModels.models.length));
+  const visibleEffortCount = Math.min(6, Math.max(1, snapshot.claudeModels.efforts.length));
+  const visibleSessionCount = Math.min(6, Math.max(1, snapshot.claudeSessions.length));
+  const modelPickerRows =
+    modelPickerOpen && !isSlashMenuOpen
+      ? snapshot.claudeModels.loading
+        ? 4
+        : visibleModelCount + 4
+      : 0;
+  const effortPickerRows =
+    effortPickerOpen && !isSlashMenuOpen && !modelPickerOpen
+      ? snapshot.claudeModels.loading
+        ? 4
+        : visibleEffortCount + 4
+      : 0;
+  const sessionPickerRows =
+    sessionPickerMode && !isSlashMenuOpen && !modelPickerOpen && !effortPickerOpen
+      ? sessionTransferring
+        ? 4
+        : visibleSessionCount + 4
+      : 0;
+  const helpCardRows =
+    helpOpen && !isSlashMenuOpen && !modelPickerOpen && !effortPickerOpen && !sessionPickerMode
+      ? 12
+      : 0;
 
   const composerInputWidth = Math.max(20, contentWidth - 4);
   const composerInputRows = Math.max(1, Math.ceil((inputValue.length + 1) / composerInputWidth));
@@ -890,6 +1220,9 @@ export function ClaudToMachineApp({
     (snapshot.remoteState?.chainPausedReason === 'limit' && !hasAnyPendingApproval && !activeAcpPerm ? 2 : 0) +
     (remoteLoadingState ? 2 : 0) +
     slashPopupRows +
+    modelPickerRows +
+    effortPickerRows +
+    sessionPickerRows +
     helpCardRows +
     (1 + composerInputRows + 1) + // marginTop + líneas de input + fila de metadata del composer
     1 + // pie de estado
@@ -955,6 +1288,66 @@ export function ClaudToMachineApp({
           setNotice('Elige Auto Approve CLI (Claude) con ←/→ + Enter (Esc cierra)');
           return;
         }
+        if (opt.action === 'claude_model') {
+          setMode('remote');
+          setHelpOpen(false);
+          setEffortPickerOpen(false);
+          setModelPickerOpen(true);
+          setNotice('Consultando modelos disponibles en claude.ai...');
+          void controller.listClaudeModels('models').then((res) => {
+            if (!res.ok) {
+              setNotice(res.error || 'No se pudieron consultar los modelos en claude.ai');
+              return;
+            }
+            const models = res.models ?? [];
+            const activeM = models.findIndex((m) => m.selected);
+            setModelPickerIndex(activeM >= 0 ? activeM : 0);
+            setNotice(
+              `Modelo actual: ${res.currentModel || 'desconocido'} · ↑/↓ elegir · Enter aplicar`,
+            );
+          });
+          return;
+        }
+        if (opt.action === 'claude_effort') {
+          setMode('remote');
+          setHelpOpen(false);
+          setModelPickerOpen(false);
+          setSessionPickerMode(null);
+          setEffortPickerOpen(true);
+          setNotice('Consultando niveles de esfuerzo en claude.ai...');
+          void controller.listClaudeModels('efforts').then((res) => {
+            if (!res.ok) {
+              setNotice(res.error || 'No se pudo consultar el esfuerzo en claude.ai');
+              return;
+            }
+            const efforts = res.efforts ?? [];
+            const activeE = efforts.findIndex((e) => e.selected);
+            setEffortPickerIndex(activeE >= 0 ? activeE : 0);
+            setNotice(
+              efforts.length > 0
+                ? `Esfuerzo actual: ${res.currentEffort || 'desconocido'} · ↑/↓ elegir · Enter aplicar`
+                : 'El modelo actual no mostró opciones de esfuerzo en claude.ai',
+            );
+          });
+          return;
+        }
+        if (opt.action === 'claude_sessions') {
+          setMode('remote');
+          setHelpOpen(false);
+          setModelPickerOpen(false);
+          setEffortPickerOpen(false);
+          controller.requestRemoteSync();
+          const sessions = snapshot.claudeSessions;
+          const activeIdx = sessions.findIndex((s) => s.sessionKey === snapshot.activeSessionKey);
+          setSessionPickerIndex(activeIdx >= 0 ? activeIdx : 0);
+          setSessionPickerMode('select');
+          setNotice(
+            sessions.length > 0
+              ? `${sessions.length} sesión(es) detectada(s) · Enter cambiar · t trasladar (.md)`
+              : 'Buscando sesiones de claude.ai...',
+          );
+          return;
+        }
         openMode(opt.action);
       };
 
@@ -970,7 +1363,17 @@ export function ClaudToMachineApp({
         executeConfigOption(configIndex);
         return;
       }
-      if (input === '1' || input === '2' || input === '3' || input === '4' || input === '5') {
+      if (
+        input === '1' ||
+        input === '2' ||
+        input === '3' ||
+        input === '4' ||
+        input === '5' ||
+        input === '6' ||
+        input === '7' ||
+        input === '8' ||
+        input === '9'
+      ) {
         const idx = Number(input) - 1;
         setConfigIndex(idx);
         executeConfigOption(idx);
@@ -998,6 +1401,144 @@ export function ClaudToMachineApp({
       if (input.toLowerCase() === 'q') {
         controller.stop();
         exit();
+      }
+      return;
+    }
+
+    // -----------------------------------------------------------------------
+    // 1.5) PANEL DE SKILLS (/skills)
+    // -----------------------------------------------------------------------
+    if (mode === 'skills') {
+      const skillList = snapshot.skills.skills;
+      const safeIdx =
+        skillList.length > 0 ? Math.min(skillIndex, skillList.length - 1) : 0;
+
+      if (skillInstallOpen) {
+        if (key.escape) {
+          setSkillInstallOpen(false);
+          setSkillInstallInput('');
+          setNotice('Instalación cancelada');
+          return;
+        }
+        if (key.return) {
+          const src = skillInstallInput.trim();
+          setSkillInstallOpen(false);
+          setSkillInstallInput('');
+          if (!src || skillInstalling) return;
+          const useProject =
+            skillInstallScope === 'project' || /(?:^|\s)--project\b/i.test(src);
+          const cleanSrc = src.replace(/(?:^|\s)--project\b/gi, '').trim();
+          setSkillInstalling(true);
+          setNotice(`Instalando skill (${useProject ? 'proyecto' : 'global'}) desde ${truncateLine(cleanSrc, 36)}...`);
+          void controller.skills
+            .install(cleanSrc, { scope: useProject ? 'project' : 'claudia' })
+            .then((res) => {
+              if (res.ok) {
+                const names = res.installed.map((s) => s.name).join(', ');
+                setNotice(`✓ Instalada (${res.installed.length}): ${truncateLine(names, 44)}`);
+              } else {
+                setNotice(`Error: ${res.error || 'No se pudo instalar la skill'}`);
+              }
+            })
+            .finally(() => {
+              setSkillInstalling(false);
+            });
+          return;
+        }
+        if (key.backspace || key.delete) {
+          setSkillInstallInput((prev) => prev.slice(0, -1));
+          return;
+        }
+        if (!key.ctrl && !key.meta && input) {
+          setSkillInstallInput((prev) => prev + input);
+        }
+        return;
+      }
+
+      if (key.escape || input.toLowerCase() === 'b') {
+        openMode('config');
+        return;
+      }
+      if (input.toLowerCase() === 'q') {
+        controller.stop();
+        exit();
+        return;
+      }
+      if (key.upArrow || input === 'k') {
+        if (skillList.length > 0) {
+          setSkillIndex((prev) => (prev + skillList.length - 1) % skillList.length);
+        }
+        return;
+      }
+      if (key.downArrow || input === 'j') {
+        if (skillList.length > 0) {
+          setSkillIndex((prev) => (prev + 1) % skillList.length);
+        }
+        return;
+      }
+      if (key.return || input === ' ') {
+        const picked = skillList[safeIdx];
+        if (picked) {
+          const res = controller.skills.toggleSkillEnabled(picked.id);
+          if (res.ok && res.skill) {
+            setNotice(
+              `${res.skill.name}: ${res.skill.enabled ? 'activada en <skills>' : 'desactivada'}`,
+            );
+          }
+        }
+        return;
+      }
+      if (input.toLowerCase() === 'i' || input.toLowerCase() === 'a') {
+        setSkillInstallOpen(true);
+        setSkillInstallInput('');
+        setNotice('Pega ruta local, owner/repo, URL de GitHub o SKILL.md y pulsa Enter');
+        return;
+      }
+      if (input.toLowerCase() === 't') {
+        const nextScope = skillInstallScope === 'claudia' ? 'project' : 'claudia';
+        setSkillInstallScope(nextScope);
+        setNotice(
+          nextScope === 'project'
+            ? 'Destino de instalación: proyecto (.agents/skills)'
+            : 'Destino de instalación: global (claudia)',
+        );
+        return;
+      }
+      if (input.toLowerCase() === 'p') {
+        const nextSnap = controller.skills.toggleInjectInPrompt();
+        setNotice(
+          nextSnap.injectInPrompt
+            ? 'Etiqueta <skills> ACTIVADA en el prompt de inicio de contexto'
+            : 'Etiqueta <skills> DESACTIVADA en el prompt de inicio',
+        );
+        return;
+      }
+      if (input.toLowerCase() === 'd' || key.delete) {
+        const picked = skillList[safeIdx];
+        if (picked) {
+          const res = controller.skills.remove(picked.id);
+          setNotice(
+            res.ok
+              ? `Skill eliminada: ${picked.name}`
+              : res.error || 'No se pudo eliminar',
+          );
+          setSkillIndex((prev) => Math.max(0, Math.min(prev, Math.max(0, skillList.length - 2))));
+        }
+        return;
+      }
+      if (input.toLowerCase() === 'r') {
+        const snap = controller.skills.reload();
+        setNotice(`Skills recargadas: ${snap.enabledCount}/${snap.skills.length} activas`);
+        return;
+      }
+      if (input.toLowerCase() === 's') {
+        const res = controller.sendRemotePrompt();
+        setNotice(
+          res.ok
+            ? `Protocolo con <skills> (${snapshot.skills.enabledCount}) enviado a Claude`
+            : res.error || 'Extensión no conectada',
+        );
+        return;
       }
       return;
     }
@@ -1681,6 +2222,211 @@ export function ClaudToMachineApp({
         return;
       }
 
+      // Selector interactivo de SESIONES / VENTANAS y TRASLADO .md (/sessions y /transfer)
+      if (sessionPickerMode) {
+        const sessions = snapshot.claudeSessions;
+        const safeIdx = sessions.length > 0 ? Math.min(sessionPickerIndex, sessions.length - 1) : 0;
+        const picked = sessions[safeIdx] ?? null;
+
+        const runTransferToPicked = (autoSend: boolean) => {
+          if (!picked || sessionTransferring) return;
+          if (picked.sessionKey === snapshot.activeSessionKey) {
+            setNotice('Elige una ventana/navegador/pestaña diferente a la sesión activa');
+            return;
+          }
+          setSessionTransferring(true);
+          setNotice(
+            `Recopilando chat en .md e inyectando en [${picked.browserLabel}] ${truncateLine(picked.convTitle, 26)}...`,
+          );
+          void controller
+            .transferChatToSession(picked.sessionKey, { autoSend })
+            .then((res) => {
+              if (res.ok) {
+                setSessionPickerMode(null);
+                setHiddenMessageCount(0);
+                setScrollOffset(0);
+                if (res.autoSent) setAwaitingReplyBaseCount(0);
+                setNotice(
+                  `✓ Chat trasladado (${res.messageCount} turnos, ${res.markdownLength} chars) -> [${picked.browserLabel}]${res.autoSent ? ' y enviado' : ' (pegado sin enviar)'}`,
+                );
+              } else {
+                setNotice(`Error al trasladar: ${res.error || 'fallo desconocido'}`);
+              }
+            })
+            .finally(() => {
+              setSessionTransferring(false);
+            });
+        };
+
+        if (key.escape) {
+          if (!sessionTransferring) {
+            setSessionPickerMode(null);
+            setNotice('Selector de sesiones cerrado');
+          }
+          return;
+        }
+        if (input.toLowerCase() === 'r') {
+          controller.requestRemoteSync();
+          setNotice('Actualizando ventanas y navegadores conectados...');
+          return;
+        }
+        if (key.upArrow || input === 'k') {
+          if (sessions.length > 0) {
+            setSessionPickerIndex((prev) => (prev + sessions.length - 1) % sessions.length);
+          }
+          return;
+        }
+        if (key.downArrow || input === 'j') {
+          if (sessions.length > 0) {
+            setSessionPickerIndex((prev) => (prev + 1) % sessions.length);
+          }
+          return;
+        }
+        if (input.toLowerCase() === 't') {
+          runTransferToPicked(true);
+          return;
+        }
+        if (input.toLowerCase() === 'p') {
+          runTransferToPicked(false);
+          return;
+        }
+        if (key.return && picked && !sessionTransferring) {
+          if (sessionPickerMode === 'transfer') {
+            runTransferToPicked(true);
+          } else {
+            const res = controller.selectClaudeSession(picked.sessionKey);
+            if (res.ok) {
+              setSessionPickerMode(null);
+              setHiddenMessageCount(0);
+              setScrollOffset(0);
+              setNotice(
+                `✓ Sesión activa: [${picked.browserLabel}] ${truncateLine(picked.convTitle, 32)}`,
+              );
+            } else {
+              setNotice(res.error || 'No se pudo cambiar de sesión');
+            }
+          }
+          return;
+        }
+        return;
+      }
+
+      // Selector interactivo de MODELO de Claude Web (/model)
+      if (modelPickerOpen) {
+        const models = snapshot.claudeModels.models;
+
+        if (key.escape) {
+          setModelPickerOpen(false);
+          setNotice('Selector de modelo cerrado');
+          return;
+        }
+        if (input.toLowerCase() === 'r') {
+          setNotice('Actualizando modelos desde claude.ai...');
+          void controller.listClaudeModels('models').then((res) => {
+            if (!res.ok) {
+              setNotice(res.error || 'No se pudieron actualizar los modelos');
+              return;
+            }
+            const nextM = res.models ?? [];
+            const activeM = nextM.findIndex((m) => m.selected);
+            setModelPickerIndex(activeM >= 0 ? activeM : 0);
+            setNotice(`Modelo actual: ${res.currentModel || 'desconocido'}`);
+          });
+          return;
+        }
+        if (key.upArrow || input === 'k') {
+          if (models.length > 0) {
+            setModelPickerIndex((prev) => (prev + models.length - 1) % models.length);
+          }
+          return;
+        }
+        if (key.downArrow || input === 'j') {
+          if (models.length > 0) {
+            setModelPickerIndex((prev) => (prev + 1) % models.length);
+          }
+          return;
+        }
+        if (key.return && !snapshot.claudeModels.loading) {
+          if (models.length > 0) {
+            const mdl = models[Math.min(modelPickerIndex, models.length - 1)];
+            if (mdl) {
+              setNotice(`Seleccionando modelo "${mdl.name}" en claude.ai...`);
+              void controller
+                .selectClaudeModel({ modelId: mdl.id, modelName: mdl.name })
+                .then((res) => {
+                  if (res.ok) {
+                    setModelPickerOpen(false);
+                    setNotice(`✓ Modelo cambiado a: ${res.currentModel || mdl.name}`);
+                  } else {
+                    setNotice(`Error: ${res.error || 'No se pudo cambiar el modelo'}`);
+                  }
+                });
+            }
+          }
+          return;
+        }
+        return;
+      }
+
+      // Selector interactivo independiente de ESFUERZO de Claude Web (/esfuerzo)
+      if (effortPickerOpen) {
+        const efforts = snapshot.claudeModels.efforts;
+
+        if (key.escape) {
+          setEffortPickerOpen(false);
+          setNotice('Selector de esfuerzo cerrado');
+          return;
+        }
+        if (input.toLowerCase() === 'r') {
+          setNotice('Actualizando niveles de esfuerzo desde claude.ai...');
+          void controller.listClaudeModels('efforts').then((res) => {
+            if (!res.ok) {
+              setNotice(res.error || 'No se pudieron actualizar los niveles de esfuerzo');
+              return;
+            }
+            const nextE = res.efforts ?? [];
+            const activeE = nextE.findIndex((e) => e.selected);
+            setEffortPickerIndex(activeE >= 0 ? activeE : 0);
+            setNotice(
+              nextE.length > 0
+                ? `Esfuerzo actual: ${res.currentEffort || 'desconocido'}`
+                : 'El modelo actual no mostró opciones de esfuerzo',
+            );
+          });
+          return;
+        }
+        if (key.upArrow || key.leftArrow || input === 'k') {
+          if (efforts.length > 0) {
+            setEffortPickerIndex((prev) => (prev + efforts.length - 1) % efforts.length);
+          }
+          return;
+        }
+        if (key.downArrow || key.rightArrow || input === 'j') {
+          if (efforts.length > 0) {
+            setEffortPickerIndex((prev) => (prev + 1) % efforts.length);
+          }
+          return;
+        }
+        if (key.return && !snapshot.claudeModels.loading) {
+          if (efforts.length > 0) {
+            const eff = efforts[Math.min(effortPickerIndex, efforts.length - 1)];
+            if (eff) {
+              setNotice(`Aplicando esfuerzo "${eff.name}" en claude.ai...`);
+              void controller.selectClaudeModel({ effort: eff.id }).then((res) => {
+                if (res.ok) {
+                  setEffortPickerOpen(false);
+                  setNotice(`✓ Esfuerzo aplicado: ${res.currentModel || eff.name}`);
+                } else {
+                  setNotice(`Error: ${res.error || 'No se pudo cambiar el esfuerzo'}`);
+                }
+              });
+            }
+          }
+          return;
+        }
+        return;
+      }
+
       if (key.escape) {
         if (helpOpen) {
           setHelpOpen(false);
@@ -1936,9 +2682,23 @@ export function ClaudToMachineApp({
                           ? `● ${snapshot.acp.agentName || snapshot.acp.preset}`
                           : `○ ${snapshot.acp.availablePresets.join('/') || 'off'}`
                       }${acpAutoBadge}`
-                    : opt.action === 'toggle_auto'
-                      ? cliAutoLabel
-                      : opt.tag;
+                    : opt.action === 'skills'
+                      ? snapshot.skills.injectInPrompt
+                        ? `● ${snapshot.skills.enabledCount}/${snapshot.skills.skills.length} <skills>`
+                        : `○ off (${snapshot.skills.skills.length})`
+                      : opt.action === 'claude_model'
+                        ? snapshot.claudeModels.currentModelName ||
+                          snapshot.remoteState?.currentModel ||
+                          'consultar'
+                        : opt.action === 'claude_effort'
+                          ? snapshot.remoteState?.currentEffort ||
+                            snapshot.claudeModels.currentEffort ||
+                            'consultar'
+                          : opt.action === 'claude_sessions'
+                            ? `● ${snapshot.claudeSessions.length} ses`
+                            : opt.action === 'toggle_auto'
+                              ? cliAutoLabel
+                              : opt.tag;
 
               return (
                 <Box key={opt.key} justifyContent="space-between">
@@ -2002,7 +2762,173 @@ export function ClaudToMachineApp({
         >
           <Text color={THEME.muted} wrap="truncate-end">{shortCwd}</Text>
           <Text color={THEME.muted} wrap="truncate-end">
-            <Text color={THEME.text}>↑↓</Text> mover  <Text color={THEME.text}>enter</Text> abrir  <Text color={THEME.text}>1-5</Text> ir  <Text color={THEME.text}>esc</Text> chat  <Text color={THEME.text}>q</Text> salir
+            <Text color={THEME.text}>↑↓</Text> mover  <Text color={THEME.text}>enter</Text> abrir  <Text color={THEME.text}>1-9</Text> ir  <Text color={THEME.text}>esc</Text> chat  <Text color={THEME.text}>q</Text> salir
+          </Text>
+        </Box>
+      </Box>
+    );
+  }
+
+  // =========================================================================
+  // RENDER: 1.5) PANEL DE SKILLS (/skills)
+  // =========================================================================
+  if (mode === 'skills') {
+    const skillList = snapshot.skills.skills;
+    const safeIdx =
+      skillList.length > 0 ? Math.min(skillIndex, skillList.length - 1) : 0;
+    const maxVisibleSkills = Math.max(4, Math.min(10, termSize.rows - 14));
+    const startIdx = Math.max(
+      0,
+      Math.min(
+        safeIdx - Math.floor(maxVisibleSkills / 2),
+        Math.max(0, skillList.length - maxVisibleSkills),
+      ),
+    );
+    const visibleSkills = skillList.slice(startIdx, startIdx + maxVisibleSkills);
+    const selectedSkill = skillList[safeIdx] ?? null;
+
+    return (
+      <Box flexDirection="column" paddingX={2} paddingY={0}>
+        <Box
+          borderStyle="single"
+          borderTop={false}
+          borderLeft={false}
+          borderRight={false}
+          borderBottom
+          borderColor={THEME.border}
+          justifyContent="space-between"
+        >
+          <Text bold color={THEME.text} wrap="truncate-end">
+            <Text color={THEME.accent}>◆</Text> Skills{' '}
+            <Text color={THEME.muted} bold={false}>
+              · etiqueta &lt;skills&gt; en el prompt inicial
+            </Text>
+          </Text>
+          <Box gap={2} flexShrink={0}>
+            <Text color={snapshot.skills.injectInPrompt ? THEME.ok : THEME.warn} bold>
+              {snapshot.skills.injectInPrompt
+                ? `● <skills> ON (${snapshot.skills.enabledCount}/${skillList.length})`
+                : '○ <skills> OFF'}
+            </Text>
+            <Text color={THEME.tag}>
+              destino:{skillInstallScope === 'project' ? 'proyecto' : 'global'}
+            </Text>
+          </Box>
+        </Box>
+
+        {skillInstallOpen ? (
+          <Box
+            marginTop={1}
+            borderStyle="bold"
+            borderLeft
+            borderTop={false}
+            borderRight={false}
+            borderBottom={false}
+            borderColor={THEME.ok}
+            paddingLeft={2}
+            flexDirection="column"
+          >
+            <Text color={THEME.ok} bold>
+              Instalar skill ({skillInstallScope === 'project' ? '.agents/skills del proyecto' : 'global claudia'})
+            </Text>
+            <Text color={THEME.muted} wrap="truncate-end">
+              Acepta: ruta local, owner/repo, owner/repo@skill, URL GitHub, skills.sh o SKILL.md raw
+            </Text>
+            <Box marginTop={0}>
+              <Text color={THEME.accent} bold>&gt; </Text>
+              <Text color={THEME.text}>{skillInstallInput}</Text>
+              <Text inverse> </Text>
+            </Box>
+            <Text color={THEME.muted}>
+              <Text color={THEME.text}>enter</Text> instalar   <Text color={THEME.text}>esc</Text> cancelar
+            </Text>
+          </Box>
+        ) : (
+          <Box
+            marginTop={1}
+            borderStyle="bold"
+            borderLeft
+            borderTop={false}
+            borderRight={false}
+            borderBottom={false}
+            borderColor={THEME.accent}
+            paddingLeft={2}
+            flexDirection="column"
+          >
+            {skillList.length === 0 ? (
+              <Box flexDirection="column">
+                <Text color={THEME.muted}>
+                  No hay skills instaladas todavía. Pulsa <Text color={THEME.text} bold>i</Text> para instalar una o usa <Text color={THEME.accent}>/skills install &lt;ruta|owner/repo|url&gt;</Text>.
+                </Text>
+                <Text color={THEME.muted} wrap="truncate-end">
+                  Carpeta global: {shortenPath(snapshot.skills.skillsDir, contentWidth - 20)}
+                </Text>
+              </Box>
+            ) : (
+              visibleSkills.map((sk, offset) => {
+                const absIdx = startIdx + offset;
+                const focused = absIdx === safeIdx;
+                const scopeBadge =
+                  sk.scope === 'project' ? 'proyecto' : sk.scope === 'claudia' ? 'claudia' : 'global';
+                return (
+                  <Box key={sk.id} justifyContent="space-between">
+                    <Text wrap="truncate-end">
+                      <Text color={focused ? THEME.accent : THEME.muted} bold={focused}>
+                        {focused ? '❯ ' : '  '}
+                      </Text>
+                      <Text color={sk.enabled ? THEME.ok : THEME.muted} bold={sk.enabled}>
+                        {sk.enabled ? '[x] ' : '[ ] '}
+                      </Text>
+                      <Text color={focused ? THEME.text : sk.enabled ? THEME.text : THEME.muted} bold={focused}>
+                        {sk.name}
+                      </Text>
+                      <Text color={THEME.muted}>
+                        {'  '}
+                        {truncateLine(sk.description, Math.max(20, contentWidth - sk.name.length - 26))}
+                      </Text>
+                    </Text>
+                    <Text color={sk.scope === 'project' ? THEME.ai : THEME.muted}>
+                      {' '}[{scopeBadge}]
+                    </Text>
+                  </Box>
+                );
+              })
+            )}
+          </Box>
+        )}
+
+        {selectedSkill && !skillInstallOpen ? (
+          <Box marginTop={1} paddingLeft={1} flexDirection="column">
+            <Text color={THEME.muted} wrap="truncate-end">
+              Ruta: <Text color={THEME.text}>{shortenPath(selectedSkill.filePath, contentWidth - 10)}</Text>
+            </Text>
+            <Text color={THEME.muted} wrap="truncate-end">
+              {selectedSkill.description}
+            </Text>
+          </Box>
+        ) : null}
+
+        <Box marginTop={1} paddingLeft={1}>
+          <Text color={skillInstalling ? THEME.warn : THEME.muted} wrap="truncate-end">
+            {skillInstalling ? `${SPINNER_FRAMES[animTick % SPINNER_FRAMES.length]} ${notice}` : notice}
+          </Text>
+        </Box>
+
+        <Box
+          marginTop={1}
+          borderStyle="single"
+          borderTop
+          borderLeft={false}
+          borderRight={false}
+          borderBottom={false}
+          borderColor={THEME.border}
+          justifyContent="space-between"
+        >
+          <Text color={THEME.muted} wrap="truncate-end">
+            <Text color={THEME.text}>enter</Text> on/off  <Text color={THEME.text}>i</Text> instalar  <Text color={THEME.text}>t</Text> destino  <Text color={THEME.text}>p</Text> &lt;skills&gt;  <Text color={THEME.text}>d</Text> borrar  <Text color={THEME.text}>s</Text> enviar /prompt
+          </Text>
+          <Text color={THEME.muted}>
+            <Text color={THEME.text}>r</Text> recargar  <Text color={THEME.text}>esc</Text> volver
           </Text>
         </Box>
       </Box>
@@ -3164,8 +4090,22 @@ export function ClaudToMachineApp({
         </Text>
         <Box gap={2} flexShrink={0}>
           <Text color={claudeReady ? THEME.ok : claudeTabOpen ? THEME.warn : THEME.err}>
-            {claudeReady ? '● Claude' : claudeTabOpen ? '◐ Sin input' : '○ Sin Claude'}
+            {claudeReady
+              ? `● ${truncateLine(snapshot.remoteState?.currentModel || snapshot.claudeModels.currentModel || 'Claude', 20)}`
+              : claudeTabOpen
+                ? '◐ Sin input'
+                : '○ Sin Claude'}
           </Text>
+          {snapshot.claudeSessions.length > 1 ? (
+            <Text color={THEME.ai}>
+              [{truncateLine(
+                snapshot.claudeSessions.find((s) => s.sessionKey === snapshot.activeSessionKey)
+                  ?.browserLabel || 'Ses',
+                10,
+              )}
+              ·{snapshot.claudeSessions.length}]
+            </Text>
+          ) : null}
           <Text color={snapshot.mcpEnabled ? THEME.ok : THEME.muted}>
             {snapshot.mcpEnabled ? '● MCP' : '○ MCP'}
           </Text>
@@ -3182,6 +4122,13 @@ export function ClaudToMachineApp({
               ? `● ACP:${truncateLine(snapshot.acp.agentName || snapshot.acp.preset, 10)}`
               : '○ ACP'}
           </Text>
+          {snapshot.skills.enabledCount > 0 ? (
+            <Text color={snapshot.skills.injectInPrompt ? THEME.ai : THEME.muted}>
+              {snapshot.skills.injectInPrompt
+                ? `● SK:${snapshot.skills.enabledCount}`
+                : `○ SK:${snapshot.skills.enabledCount}`}
+            </Text>
+          ) : null}
           <Text color={snapshot.autoApprove ? THEME.ok : THEME.warn} bold>
             {snapshot.cliAutoApproveMode === 'none'
               ? 'CONFIRMAR'
@@ -3427,6 +4374,270 @@ export function ClaudToMachineApp({
             });
           })()}
         </Box>
+      ) : modelPickerOpen ? (
+        <Box
+          marginTop={1}
+          borderStyle="bold"
+          borderLeft
+          borderTop={false}
+          borderRight={false}
+          borderBottom={false}
+          borderColor={THEME.ai}
+          paddingLeft={2}
+          flexDirection="column"
+        >
+          <Box justifyContent="space-between">
+            <Text color={THEME.ai} bold wrap="truncate-end">
+              ◆ Modelo de Claude Web{' '}
+              <Text color={THEME.muted} bold={false}>
+                · actual: {snapshot.claudeModels.currentModel || snapshot.remoteState?.currentModel || '—'}
+              </Text>
+            </Text>
+            <Text color={THEME.muted}>
+              {snapshot.claudeModels.lockedCount > 0
+                ? `+${snapshot.claudeModels.lockedCount} Pro/Max · `
+                : ''}
+              r recargar · esc cerrar
+            </Text>
+          </Box>
+
+          {snapshot.claudeModels.loading ? (
+            <Box flexDirection="column">
+              <Text color={THEME.warn}>
+                {SPINNER_FRAMES[animTick % SPINNER_FRAMES.length]} Consultando modelos en claude.ai...
+              </Text>
+              <Text color={THEME.muted}>Leyendo selector principal y Más modelos...</Text>
+            </Box>
+          ) : snapshot.claudeModels.error ? (
+            <Box flexDirection="column">
+              <Text color={THEME.err} wrap="truncate-end">
+                {snapshot.claudeModels.error}
+              </Text>
+              <Text color={THEME.muted}>Pulsa r para reintentar o Esc para cerrar.</Text>
+            </Box>
+          ) : (
+            <Box flexDirection="column">
+              {snapshot.claudeModels.models.length === 0 ? (
+                <Text color={THEME.muted}>No se detectaron modelos seleccionables en claude.ai.</Text>
+              ) : (
+                (() => {
+                  const list = snapshot.claudeModels.models;
+                  const safeM = Math.min(modelPickerIndex, list.length - 1);
+                  const start = Math.max(
+                    0,
+                    Math.min(
+                      safeM - Math.floor(visibleModelCount / 2),
+                      Math.max(0, list.length - visibleModelCount),
+                    ),
+                  );
+                  return list.slice(start, start + visibleModelCount).map((m, offset) => {
+                    const absIdx = start + offset;
+                    const focused = absIdx === safeM;
+                    return (
+                      <Box key={m.id} justifyContent="space-between">
+                        <Text wrap="truncate-end">
+                          <Text color={focused ? THEME.accent : THEME.muted} bold={focused}>
+                            {focused ? '❯ ' : '  '}
+                          </Text>
+                          <Text color={m.selected ? THEME.ok : THEME.muted}>
+                            {m.selected ? '● ' : '○ '}
+                          </Text>
+                          <Text color={focused || m.selected ? THEME.text : THEME.muted} bold={focused || m.selected}>
+                            {m.name}
+                          </Text>
+                          {m.description ? (
+                            <Text color={THEME.muted}>
+                              {'  '}
+                              {truncateLine(m.description, Math.max(16, contentWidth - m.name.length - 26))}
+                            </Text>
+                          ) : null}
+                        </Text>
+                        <Text color={THEME.muted}>
+                          {m.inSubmenu ? ' [Más modelos]' : ''}
+                        </Text>
+                      </Box>
+                    );
+                  });
+                })()
+              )}
+
+              <Text color={THEME.muted} wrap="truncate-end">
+                <Text color={THEME.text}>↑/↓</Text> elegir modelo  ·  <Text color={THEME.text}>enter</Text> aplicar  ·  <Text color={THEME.text}>/esfuerzo</Text> cambiar esfuerzo  ·  <Text color={THEME.text}>esc</Text> cerrar
+              </Text>
+            </Box>
+          )}
+        </Box>
+      ) : effortPickerOpen ? (
+        <Box
+          marginTop={1}
+          borderStyle="bold"
+          borderLeft
+          borderTop={false}
+          borderRight={false}
+          borderBottom={false}
+          borderColor={THEME.tag}
+          paddingLeft={2}
+          flexDirection="column"
+        >
+          <Box justifyContent="space-between">
+            <Text color={THEME.tag} bold wrap="truncate-end">
+              ◆ Esfuerzo de Claude Web{' '}
+              <Text color={THEME.muted} bold={false}>
+                · actual: {snapshot.claudeModels.currentEffort || snapshot.remoteState?.currentEffort || '—'}
+              </Text>
+            </Text>
+            <Text color={THEME.muted}>r recargar · esc cerrar</Text>
+          </Box>
+
+          {snapshot.claudeModels.loading ? (
+            <Box flexDirection="column">
+              <Text color={THEME.warn}>
+                {SPINNER_FRAMES[animTick % SPINNER_FRAMES.length]} Consultando submenú Esfuerzo en claude.ai...
+              </Text>
+              <Text color={THEME.muted}>Leyendo niveles disponibles (Bajo, Medio, Alto, Extra, Máx)...</Text>
+            </Box>
+          ) : snapshot.claudeModels.error ? (
+            <Box flexDirection="column">
+              <Text color={THEME.err} wrap="truncate-end">
+                {snapshot.claudeModels.error}
+              </Text>
+              <Text color={THEME.muted}>Pulsa r para reintentar o Esc para cerrar.</Text>
+            </Box>
+          ) : (
+            <Box flexDirection="column">
+              {snapshot.claudeModels.efforts.length === 0 ? (
+                <Text color={THEME.muted}>
+                  El modelo actual no mostró niveles de esfuerzo en claude.ai (pulsa r para reintentar).
+                </Text>
+              ) : (
+                snapshot.claudeModels.efforts.slice(0, visibleEffortCount).map((eff, idx) => {
+                  const focused = idx === Math.min(effortPickerIndex, snapshot.claudeModels.efforts.length - 1);
+                  const isWarn = Boolean(eff.badge && /4×|4x|más|more/i.test(eff.badge));
+                  return (
+                    <Box key={eff.id} justifyContent="space-between">
+                      <Text wrap="truncate-end">
+                        <Text color={focused ? THEME.accent : THEME.muted} bold={focused}>
+                          {focused ? '❯ ' : '  '}
+                        </Text>
+                        <Text color={eff.selected ? THEME.ok : THEME.muted}>
+                          {eff.selected ? '● ' : '○ '}
+                        </Text>
+                        <Text color={focused || eff.selected ? THEME.text : THEME.muted} bold={focused || eff.selected}>
+                          {eff.name}
+                        </Text>
+                        <Text color={THEME.muted}>  ({eff.id})</Text>
+                      </Text>
+                      {eff.badge ? (
+                        <Text color={isWarn ? THEME.warn : THEME.muted}>
+                          {isWarn ? `⚠ ${eff.badge}` : eff.badge}
+                        </Text>
+                      ) : null}
+                    </Box>
+                  );
+                })
+              )}
+
+              <Text color={THEME.muted} wrap="truncate-end">
+                <Text color={THEME.text}>↑/↓</Text> elegir esfuerzo  ·  <Text color={THEME.text}>enter</Text> aplicar  ·  <Text color={THEME.text}>r</Text> recargar  ·  <Text color={THEME.text}>esc</Text> cerrar
+              </Text>
+            </Box>
+          )}
+        </Box>
+      ) : sessionPickerMode ? (
+        <Box
+          marginTop={1}
+          borderStyle="bold"
+          borderLeft
+          borderTop={false}
+          borderRight={false}
+          borderBottom={false}
+          borderColor={sessionPickerMode === 'transfer' ? THEME.warn : THEME.accent}
+          paddingLeft={2}
+          flexDirection="column"
+        >
+          <Box justifyContent="space-between">
+            <Text color={sessionPickerMode === 'transfer' ? THEME.warn : THEME.accent} bold wrap="truncate-end">
+              {sessionPickerMode === 'transfer'
+                ? '◆ Trasladar chat (.md) → elige ventana/navegador destino'
+                : `◆ Sesiones de Claude Web · ${snapshot.claudeSessions.length} conectada(s)`}
+            </Text>
+            <Text color={THEME.muted}>r recargar · esc cerrar</Text>
+          </Box>
+
+          {sessionTransferring ? (
+            <Box flexDirection="column">
+              <Text color={THEME.warn}>
+                {SPINNER_FRAMES[animTick % SPINNER_FRAMES.length]} Recopilando conversación en Markdown e inyectando en el destino...
+              </Text>
+              <Text color={THEME.muted}>Esperando confirmación de la ventana/navegador destino...</Text>
+            </Box>
+          ) : snapshot.claudeSessions.length === 0 ? (
+            <Box flexDirection="column">
+              <Text color={THEME.muted}>
+                No hay sesiones de claude.ai conectadas. Abre https://claude.ai en uno o más navegadores/ventanas.
+              </Text>
+              <Text color={THEME.muted}>Pulsa r para volver a buscar o Esc para cerrar.</Text>
+            </Box>
+          ) : (
+            <Box flexDirection="column">
+              {(() => {
+                const list = snapshot.claudeSessions;
+                const safeS = Math.min(sessionPickerIndex, list.length - 1);
+                const start = Math.max(
+                  0,
+                  Math.min(
+                    safeS - Math.floor(visibleSessionCount / 2),
+                    Math.max(0, list.length - visibleSessionCount),
+                  ),
+                );
+                return list.slice(start, start + visibleSessionCount).map((ses, offset) => {
+                  const absIdx = start + offset;
+                  const focused = absIdx === safeS;
+                  const isActive = ses.sessionKey === snapshot.activeSessionKey;
+                  const modelPart = ses.currentModel ? ` · ${ses.currentModel}` : '';
+                  const msgPart = ` · ${ses.messageCount} msgs`;
+                  return (
+                    <Box key={ses.sessionKey} justifyContent="space-between">
+                      <Text wrap="truncate-end">
+                        <Text color={focused ? THEME.accent : THEME.muted} bold={focused}>
+                          {focused ? '❯ ' : '  '}
+                        </Text>
+                        <Text color={isActive ? THEME.ok : ses.claudeReady ? THEME.ai : THEME.muted}>
+                          {isActive ? '● ' : '○ '}
+                        </Text>
+                        <Text color={THEME.tag} bold={focused}>
+                          [{ses.browserLabel}]
+                        </Text>
+                        <Text color={focused || isActive ? THEME.text : THEME.muted} bold={focused || isActive}>
+                          {' '}
+                          {truncateLine(ses.convTitle, Math.max(16, contentWidth - 46))}
+                        </Text>
+                        <Text color={THEME.muted}>
+                          {truncateLine(`${modelPart}${msgPart}`, 28)}
+                        </Text>
+                      </Text>
+                      <Text color={isActive ? THEME.ok : THEME.muted} bold={isActive}>
+                        {isActive ? ' [ACTIVA]' : ses.claudeReady ? ' [lista]' : ' [sin input]'}
+                      </Text>
+                    </Box>
+                  );
+                });
+              })()}
+
+              <Text color={THEME.muted} wrap="truncate-end">
+                {sessionPickerMode === 'transfer' ? (
+                  <>
+                    <Text color={THEME.text}>↑/↓</Text> destino  ·  <Text color={THEME.text}>enter</Text> trasladar y enviar (.md)  ·  <Text color={THEME.text}>p</Text> solo pegar sin enviar  ·  <Text color={THEME.text}>esc</Text> cancelar
+                  </>
+                ) : (
+                  <>
+                    <Text color={THEME.text}>↑/↓</Text> elegir  ·  <Text color={THEME.text}>enter</Text> cambiar sesión  ·  <Text color={THEME.text}>t</Text> trasladar chat (.md)  ·  <Text color={THEME.text}>p</Text> pegar .md  ·  <Text color={THEME.text}>esc</Text> cerrar
+                  </>
+                )}
+              </Text>
+            </Box>
+          )}
+        </Box>
       ) : helpOpen ? (
         <Box
           marginTop={1}
@@ -3447,7 +4658,19 @@ export function ClaudToMachineApp({
           </Box>
           <Text wrap="truncate-end">
             <Text color={THEME.accent} bold>/config      </Text>
-            <Text color={THEME.muted}>Abrir configuración (MCP, ACP, LOG, extensión)</Text>
+            <Text color={THEME.muted}>Abrir configuración (MCP, ACP, Skills, LOG, extensión)</Text>
+          </Text>
+          <Text wrap="truncate-end">
+            <Text color={THEME.accent} bold>/sessions    </Text>
+            <Text color={THEME.muted}>Cambiar ventana/navegador/pestaña · /transfer trasladar chat (.md)</Text>
+          </Text>
+          <Text wrap="truncate-end">
+            <Text color={THEME.accent} bold>/model       </Text>
+            <Text color={THEME.muted}>Consultar/cambiar modelo (/model haiku) · /esfuerzo [bajo|medio|alto|extra|max]</Text>
+          </Text>
+          <Text wrap="truncate-end">
+            <Text color={THEME.accent} bold>/skills      </Text>
+            <Text color={THEME.muted}>Instalar/gestionar skills (o /skills install &lt;ruta|owner/repo|url&gt;)</Text>
           </Text>
           <Text wrap="truncate-end">
             <Text color={THEME.accent} bold>/log         </Text>
@@ -3459,7 +4682,7 @@ export function ClaudToMachineApp({
           </Text>
           <Text wrap="truncate-end">
             <Text color={THEME.accent} bold>/prompt      </Text>
-            <Text color={THEME.muted}>Enviar protocolo [CTM:RUN] + [CTM:DELEGATE] a Claude</Text>
+            <Text color={THEME.muted}>Enviar protocolo [CTM:RUN] + [CTM:DELEGATE] + &lt;skills&gt; a Claude</Text>
           </Text>
           <Text wrap="truncate-end">
             <Text color={THEME.accent} bold>/auto        </Text>

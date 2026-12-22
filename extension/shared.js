@@ -293,6 +293,22 @@
     return { res, data };
   }
 
+  async function readSkillRequest(port, token, name) {
+    const res = await fetch(`${getBaseUrl(port)}/api/skills/read`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ name }),
+    });
+    const data = await res.json().catch(() => ({
+      ok: false,
+      error: `HTTP ${res.status}`,
+    }));
+    return { res, data };
+  }
+
   function isClaudeUrl(url) {
     return typeof url === 'string' && /^https:\/\/claude\.ai(\/|$)/i.test(url);
   }
@@ -404,6 +420,33 @@
       );
     }
 
+    const activeSkills =
+      health && health.skillsInjectEnabled !== false && Array.isArray(health.skills)
+        ? health.skills.filter((s) => s && typeof s.name === 'string' && s.name.trim())
+        : [];
+
+    if (activeSkills.length > 0) {
+      lines.push(
+        '',
+        '<skills>',
+        'Tienes acceso a las siguientes skills instaladas localmente en la terminal del usuario.',
+        'Si alguna skill aplica a la tarea actual, DEBES cargar sus instrucciones completas (SKILL.md) ANTES de proceder usando exactamente:',
+        '',
+        '[CTM:SKILL]',
+        '<nombre-de-la-skill>',
+        '[/CTM:SKILL]',
+        '',
+        'Si delegas una tarea con [CTM:DELEGATE] que requiera una skill, indica al agente ACP la ruta exacta de su SKILL.md.',
+        '',
+        'Skills disponibles:',
+        ...activeSkills.map(
+          (skill) =>
+            `- ${skill.name} (${skill.path}): ${skill.description || 'Skill local instalada'}`,
+        ),
+        '</skills>',
+      );
+    }
+
     const cleanInitial = typeof initialUserMessage === 'string' ? initialUserMessage.trim() : '';
     if (cleanInitial) {
       lines.push(
@@ -415,7 +458,7 @@
     } else {
       lines.push(
         '',
-        'Confirma brevemente en una frase que entendiste el protocolo (sin incluir bloques [CTM:RUN] ni [CTM:DELEGATE] de ejemplo en tu confirmación) y espera mi siguiente instrucción.',
+        'Confirma brevemente en una frase que entendiste el protocolo (sin incluir bloques [CTM:RUN], [CTM:DELEGATE] ni [CTM:SKILL] de ejemplo en tu confirmación) y espera mi siguiente instrucción.',
       );
     }
 
@@ -440,6 +483,7 @@
     pushAutoApprove,
     executeRequest,
     delegateRequest,
+    readSkillRequest,
     isClaudeUrl,
     queryActiveTab,
     sendMessageToClaudeTab,
