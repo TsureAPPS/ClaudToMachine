@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ClaudToMachine — Terminal en vivo</title>
+  <link rel="stylesheet" href="./popup.css" />
+</head>
+<body class="is-sidepanel">
+  <div class="app app--sidepanel">
+    <header class="header header--sidepanel">
+      <div class="brand">
+        <img src="./icons/icon48.png" alt="" class="brand__icon" width="20" height="20" />
+        <div class="sidepanel-title-wrap">
+          <h1 class="brand__title">Terminal en vivo</h1>
+          <span id="feed-count" class="meta-text">0</span>
+        </div>
+      </div>
+
+      <div class="header__right">
+        <button id="cli-pill-btn" type="button" class="badge badge--idle badge--btn" title="Estado de la CLI local (clic para reconectar)">
+          CLI...
+        </button>
+        <span id="claude-pill" class="badge badge--idle">Claude...</span>
+        <button id="scan-now-btn" type="button" class="btn btn--ghost btn--xs" title="Volver a escanear la conversación">
+          ↻
+        </button>
+        <button id="clear-feed-btn" type="button" class="btn btn--ghost btn--xs" title="Limpiar lista de terminal">
+          Limpiar
+        </button>
+        <button id="close-sidepanel-btn" type="button" class="btn btn--ghost btn--xs" title="Cerrar panel lateral" aria-label="Cerrar panel lateral">
+          ✕
+        </button>
+      </div>
+    </header>
+
+    <div class="mode-strip">
+      <span id="mode-summary" class="mode-strip__text">Auto cmd: ON · Auto envío: ON · Límite: 5</span>
+      <span id="status-line" class="mode-strip__status" role="status" aria-live="polite"></span>
+    </div>
+
+    <div id="chain-bar" class="chain-bar" hidden>
+      <div class="chain-bar__info">
+        <span class="chain-dot" aria-hidden="true"></span>
+        <span id="chain-status-text" class="chain-bar__text">Cadena activa · Paso 1/5</span>
+      </div>
+      <div class="chain-bar__actions">
+        <button id="chain-reset-btn" type="button" class="btn btn--ghost btn--xs" title="Reiniciar el contador de pasos de la cadena a 0">
+          Reset
+        </button>
+        <button id="chain-resume-btn" type="button" class="btn btn--primary btn--xs" hidden>
+          Continuar
+        </button>
+        <button id="chain-stop-btn" type="button" class="btn btn--danger btn--xs">
+          Detener
+        </button>
+      </div>
+    </div>
+
+    <main class="terminal-stage">
+      <div id="terminal-empty" class="terminal-empty">
+        <div class="terminal-empty__row">
+          <span class="terminal-empty__title">Esperando <code>[CTM:RUN]</code> en Claude</span>
+          <button id="empty-send-prompt-btn" type="button" class="btn btn--primary btn--xs" disabled>
+            Insertar prompt CTM
+          </button>
+        </div>
+      </div>
+
+      <div id="terminal-feed" class="terminal-feed" hidden></div>
+    </main>
+  </div>
+
+  <script src="./shared.js"></script>
+  <script src="./sidepanel.js"></script>
+</body>
+</html>

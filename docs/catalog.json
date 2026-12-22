@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "category": "extensions",
+  "categoryLabel": "Extensiones y plugins",
+  "categoryDescription": "Complementos ligeros para navegadores, editores y entornos de trabajo.",
+  "categoryOrder": 5,
+  "types": [
+    "extension",
+    "cli",
+    "linux",
+    "windows",
+    "cross-platform"
+  ]
+}

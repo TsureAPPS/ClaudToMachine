@@ -1,0 +1,918 @@
+(() => {
+  'use strict';
+
+  if (typeof window.__CTM_CLAUDE_CLEANUP__ === 'function') {
+    window.__CTM_CLAUDE_CLEANUP__();
+  }
+
+  const EDITOR_SELECTORS = [
+    'div[data-testid="chat-input"][contenteditable="true"]',
+    'div.ProseMirror[data-cds="Editor"][contenteditable="true"]',
+    'div.tiptap.ProseMirror[contenteditable="true"]',
+    '[data-cds="ChatComposerEditor"] [role="textbox"][contenteditable="true"]',
+    'div[role="textbox"][contenteditable="true"]',
+  ];
+
+  const SEND_BUTTON_SELECTORS = [
+    'button[data-testid="chat-input-send"]',
+    '[data-cds-part="send-slot"] button[type="submit"]',
+    '[data-cds-part="send-slot"] button',
+    'button[aria-label="Enviar mensaje"]',
+    'button[aria-label="Send message"]',
+  ];
+
+  function waitFrame() {
+    return new Promise((resolve) => {
+      requestAnimationFrame(() => setTimeout(resolve, 16));
+    });
+  }
+
+  function findClaudeEditor() {
+    for (const selector of EDITOR_SELECTORS) {
+      const candidates = document.querySelectorAll(selector);
+      for (const el of candidates) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          return el;
+        }
+      }
+      if (candidates.length > 0) {
+        return candidates[0];
+      }
+    }
+    return null;
+  }
+
+  function findSendButton() {
+    for (const selector of SEND_BUTTON_SELECTORS) {
+      const candidates = document.querySelectorAll(selector);
+      for (const el of candidates) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          return el;
+        }
+      }
+      if (candidates.length > 0) {
+        return candidates[0];
+      }
+    }
+    return null;
+  }
+
+  function isButtonDisabled(btn) {
+    if (!btn) return true;
+    return Boolean(btn.disabled || btn.getAttribute('aria-disabled') === 'true');
+  }
+
+  async function clickSendButton(maxWaitMs = 1200) {
+    const deadline = Date.now() + maxWaitMs;
+    let btn = findSendButton();
+
+    while (Date.now() < deadline) {
+      btn = findSendButton();
+      if (btn && !isButtonDisabled(btn)) {
+        break;
+      }
+      await waitFrame();
+    }
+
+    if (!btn) {
+      return {
+        ok: false,
+        error: 'No se encontró el botón de enviar (chat-input-send) en Claude.',
+      };
+    }
+
+    if (isButtonDisabled(btn)) {
+      return {
+        ok: false,
+        error: 'El botón de enviar en Claude está deshabilitado (verifica que haya texto en el input).',
+      };
+    }
+
+    btn.focus();
+    btn.click();
+    await waitFrame();
+
+    return {
+      ok: true,
+      sent: true,
+      buttonTestId: btn.getAttribute('data-testid') || null,
+    };
+  }
+
+  function getEditorText(editor) {
+    if (editor.getAttribute('data-doc-empty') === 'true') {
+      const raw = (editor.innerText || editor.textContent || '').replace(/[\u200B\r\n]/g, '').trim();
+      if (!raw) return '';
+    }
+    return (editor.innerText || editor.textContent || '').replace(/\u200B/g, '').trim();
+  }
+
+  function selectAllInside(editor) {
+    editor.focus();
+    const sel = window.getSelection();
+    if (!sel) return;
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
+  function moveCaretToEnd(editor) {
+    editor.focus();
+    const sel = window.getSelection();
+    if (!sel) return;
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    range.collapse(false);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
+  async function clearEditor(editor) {
+    selectAllInside(editor);
+    await waitFrame();
+    try {
+      document.execCommand('selectAll', false);
+      document.execCommand('delete', false);
+    } catch {
+      // Fallback si execCommand no está disponible
+    }
+    await waitFrame();
+  }
+
+  async function tryPasteInsert(editor, text) {
+    const before = getEditorText(editor);
+
+    let dt = null;
+    try {
+      dt = new DataTransfer();
+      dt.setData('text/plain', text);
+    } catch {
+      return { handled: false, inserted: false };
+    }
+
+    const pasteEvent = new ClipboardEvent('paste', {
+      clipboardData: dt,
+      bubbles: true,
+      cancelable: true,
+    });
+
+    editor.dispatchEvent(pasteEvent);
+    await waitFrame();
+
+    const after = getEditorText(editor);
+    const sample = text.trim().slice(0, 24);
+    const inserted = sample ? after.includes(sample) : after !== before;
+
+    // Si ProseMirror hizo preventDefault(), ya procesó el evento: no disparar fallbacks encima
+    return {
+      handled: pasteEvent.defaultPrevented || inserted,
+      inserted,
+    };
+  }
+
+  async function tryExecCommandInsert(editor, text) {
+    let ok = false;
+    try {
+      ok = document.execCommand('insertText', false, text);
+    } catch {
+      ok = false;
+    }
+
+    await waitFrame();
+
+    const after = getEditorText(editor);
+    const sample = text.trim().slice(0, 24);
+    return ok || (sample.length > 0 && after.includes(sample));
+  }
+
+  async function tryDomParagraphInsert(editor, text, replace) {
+    editor.focus();
+    const lines = text.split('\n');
+
+    if (replace) {
+      editor.innerHTML = '';
+    }
+
+    const frag = document.createDocumentFragment();
+    lines.forEach((line) => {
+      const p = document.createElement('p');
+      if (line.length === 0) {
+        p.appendChild(document.createElement('br'));
+      } else {
+        p.textContent = line;
+      }
+      frag.appendChild(p);
+    });
+
+    editor.appendChild(frag);
+    moveCaretToEnd(editor);
+
+    editor.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        cancelable: false,
+        inputType: 'insertFromPaste',
+        data: text,
+      }),
+    );
+
+    await waitFrame();
+    const after = getEditorText(editor);
+    const sample = text.trim().slice(0, 24);
+    return sample.length === 0 || after.includes(sample);
+  }
+
+  async function insertIntoClaude(rawText, mode = 'append', autoSend = false) {
+    const editor = findClaudeEditor();
+    if (!editor) {
+      return {
+        ok: false,
+        error: 'No se encontró el cuadro de texto de Claude (chat-input) en esta página.',
+      };
+    }
+
+    editor.focus();
+    await waitFrame();
+
+    const existing = getEditorText(editor);
+    const replace = mode === 'replace';
+
+    if (replace && existing.length > 0) {
+      await clearEditor(editor);
+    } else if (existing.length === 0) {
+      // Asegura selección limpia dentro del párrafo vacío inicial de ProseMirror
+      selectAllInside(editor);
+      await waitFrame();
+    } else {
+      // Modo añadir: posicionar cursor al final y esperar a que ProseMirror sincronice la selección
+      moveCaretToEnd(editor);
+      await waitFrame();
+    }
+
+    const currentAfterPrep = getEditorText(editor);
+    const textToInsert = !replace && currentAfterPrep.length > 0 ? `\n${rawText}` : rawText;
+
+    let method = null;
+    const pasteResult = await tryPasteInsert(editor, textToInsert);
+    if (pasteResult.inserted) {
+      method = 'paste';
+    } else if (pasteResult.handled) {
+      await waitFrame();
+      const delayed = getEditorText(editor);
+      const sample = rawText.trim().slice(0, 24);
+      if (!sample || delayed.includes(sample)) {
+        method = 'paste';
+      }
+    }
+
+    if (!method && (await tryExecCommandInsert(editor, textToInsert))) {
+      method = 'execCommand';
+    }
+
+    if (!method && (await tryDomParagraphInsert(editor, textToInsert, replace))) {
+      method = 'dom';
+    }
+
+    if (!method) {
+      return {
+        ok: false,
+        error: 'El editor de Claude no aceptó la inserción automática.',
+      };
+    }
+
+    const result = {
+      ok: true,
+      method,
+      length: rawText.length,
+      editorText: getEditorText(editor),
+      sent: false,
+    };
+
+    if (autoSend) {
+      const sendRes = await clickSendButton();
+      if (!sendRes.ok) {
+        return {
+          ...result,
+          sent: false,
+          sendError: sendRes.error,
+        };
+      }
+      result.sent = true;
+    }
+
+    return result;
+  }
+
+  const SHELL_UNIX_LANGS = new Set(['bash', 'sh', 'zsh', 'shell', 'fish', 'console', 'terminal', 'ksh']);
+  const SHELL_WIN_LANGS = new Set(['powershell', 'ps1', 'pwsh', 'cmd', 'bat', 'batch', 'dos']);
+
+  function sanitizeCommandText(raw) {
+    const original = typeof raw === 'string' ? raw : '';
+    const hadNbsp = /\u00A0/.test(original);
+    const hadZeroWidth = /[\u200B-\u200D\uFEFF]/.test(original);
+    const cleaned = original
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n')
+      .replace(/\u00A0/g, ' ')
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .replace(/^\n+|\n+$/g, '');
+
+    return {
+      cleaned,
+      hadNbsp,
+      hadZeroWidth,
+      sanitized: hadNbsp || hadZeroWidth,
+    };
+  }
+
+  function detectBlockLanguage(groupEl, codeEl) {
+    const chromeEl = groupEl.querySelector('[data-chrome]');
+    if (chromeEl && chromeEl.textContent) {
+      const lang = chromeEl.textContent.trim().toLowerCase();
+      if (lang) return lang;
+    }
+
+    if (codeEl && codeEl.className) {
+      const match = String(codeEl.className).match(/language-([a-z0-9_+-]+)/i);
+      if (match && match[1]) return match[1].toLowerCase();
+    }
+
+    const aria = groupEl.getAttribute('aria-label') || '';
+    const ariaMatch = aria.match(/c[oó]digo\s+([a-z0-9_+-]+)/i) || aria.match(/code\s+([a-z0-9_+-]+)/i);
+    if (ariaMatch && ariaMatch[1]) return ariaMatch[1].toLowerCase();
+
+    return 'text';
+  }
+
+  function classifyOsFamily(language) {
+    if (SHELL_UNIX_LANGS.has(language)) return 'unix';
+    if (SHELL_WIN_LANGS.has(language)) return 'windows';
+    return 'other';
+  }
+
+  function detectProtocolMetadata(groupEl, cleanedCommand) {
+    const wrapper = groupEl.closest('[data-not-prose]') || groupEl;
+    let isProtocol = false;
+    let requiresConfirmByTag = false;
+    let reason = '';
+    let finalCommand = cleanedCommand;
+
+    const parseTagAttrs = (tagText) => {
+      if (/\b(confirm|write|modify|sudo|danger)\b/i.test(tagText)) {
+        requiresConfirmByTag = true;
+      }
+    };
+
+    // 1. Buscar etiqueta [CTM:RUN] o [CTM:RUN confirm] en los párrafos inmediatamente anteriores
+    let prev = wrapper.previousElementSibling;
+    let steps = 0;
+    while (prev && steps < 3) {
+      const txt = (prev.textContent || '').trim();
+      if (/\[\/CTM:RUN\]/i.test(txt)) {
+        break;
+      }
+      const tagMatch = txt.match(/\[CTM:RUN([^\]]*)\]/i);
+      if (tagMatch) {
+        isProtocol = true;
+        parseTagAttrs(tagMatch[1] || '');
+        const withoutTag = txt.replace(/\[CTM:RUN[^\]]*\]/gi, '').trim();
+        const motivoMatch = withoutTag.match(/motivo\s*:\s*(.+)/i);
+        reason = (motivoMatch ? motivoMatch[1] : withoutTag).trim();
+        break;
+      }
+      if (!reason && /^motivo\s*:/i.test(txt)) {
+        reason = txt.replace(/^motivo\s*:\s*/i, '').trim();
+      }
+      prev = prev.previousElementSibling;
+      steps += 1;
+    }
+
+    // 2. Fallback: si Claude puso "# [CTM:RUN] ..." en la primera línea del bloque de código
+    const lines = finalCommand.split('\n');
+    if (lines.length > 0) {
+      const inlineMatch = lines[0].match(/^\s*#\s*\[CTM:RUN([^\]]*)\]\s*(.*)$/i);
+      if (inlineMatch) {
+        isProtocol = true;
+        parseTagAttrs(inlineMatch[1] || '');
+        const inlineReason = (inlineMatch[2] || '').trim();
+        if (inlineReason && !reason) reason = inlineReason;
+        finalCommand = lines.slice(1).join('\n').trim();
+      }
+    }
+
+    return {
+      isProtocol,
+      requiresConfirmByTag,
+      reason,
+      command: finalCommand,
+    };
+  }
+
+  function extractClaudeCodeBlocks(scope = 'latest') {
+    const chatColumn = document.querySelector('main[data-testid="chat-column"]');
+    const convId = chatColumn?.getAttribute('data-conv-id') || null;
+    const assistantNodes = Array.from(document.querySelectorAll('div[data-testid="assistant-message"]'));
+    const humanMessageCount = document.querySelectorAll('article[data-perf-row="human"]').length;
+
+    if (assistantNodes.length === 0) {
+      return {
+        ok: true,
+        convId,
+        totalMessages: 0,
+        humanMessageCount,
+        streaming: false,
+        blocks: [],
+      };
+    }
+
+    const targetMessages =
+      scope === 'all' ? assistantNodes : [assistantNodes[assistantNodes.length - 1]];
+
+    const blocks = [];
+    let anyStreaming = false;
+
+    targetMessages.forEach((msgEl, msgIdx) => {
+      const turnKey = msgEl.getAttribute('data-turn-key') || `msg_${msgIdx}`;
+      const isStreaming =
+        msgEl.getAttribute('data-is-streaming') === 'true' ||
+        msgEl.closest('article')?.getAttribute('data-perf-row-streaming') === 'true';
+      if (isStreaming) anyStreaming = true;
+
+      const turnWrapper = msgEl.closest('[data-testid="transcript-row"]');
+      const turnIndex = turnWrapper?.getAttribute('data-index') ?? String(msgIdx);
+      const isLastMessage =
+        turnWrapper?.getAttribute('data-last-message') === 'true' ||
+        msgEl === assistantNodes[assistantNodes.length - 1];
+
+      const proseRoot = msgEl.querySelector('.standard-markdown') || msgEl.querySelector('[data-cds="Prose"]') || msgEl;
+      const groupNodes = Array.from(proseRoot.querySelectorAll('[data-not-prose] [role="group"]'));
+      const seenCodes = new Set();
+
+      const addBlock = (groupEl, codeEl, idx) => {
+        if (!codeEl || seenCodes.has(codeEl)) return;
+        seenCodes.add(codeEl);
+
+        const rawText = codeEl.textContent || '';
+        const { cleaned, hadNbsp, hadZeroWidth, sanitized } = sanitizeCommandText(rawText);
+        if (!cleaned.trim()) return;
+
+        const protocol = detectProtocolMetadata(groupEl || codeEl, cleaned);
+        if (!protocol.command.trim()) return;
+
+        const language = detectBlockLanguage(groupEl || codeEl, codeEl);
+        const osFamily = classifyOsFamily(language);
+        const lineCount = protocol.command.split('\n').length;
+
+        blocks.push({
+          id: `${turnKey}:${idx}`,
+          turnKey,
+          turnIndex,
+          isLastMessage,
+          isStreaming,
+          isProtocol: protocol.isProtocol,
+          requiresConfirmByTag: protocol.requiresConfirmByTag,
+          reason: protocol.reason,
+          language,
+          osFamily,
+          isShell: osFamily === 'unix' || osFamily === 'windows',
+          highlight: codeEl.getAttribute('data-highlight') || null,
+          command: protocol.command,
+          lineCount,
+          sanitized,
+          hadNbsp,
+          hadZeroWidth,
+        });
+      };
+
+      groupNodes.forEach((groupEl, idx) => {
+        const codeEl = groupEl.querySelector('pre.code-block__code code') || groupEl.querySelector('pre code');
+        addBlock(groupEl, codeEl, idx);
+      });
+
+      // Fallback si algún bloque <pre><code> no tuviera [data-not-prose] [role="group"]
+      const fallbackCodes = Array.from(proseRoot.querySelectorAll('pre code'));
+      fallbackCodes.forEach((codeEl, idx) => {
+        addBlock(codeEl.closest('[role="group"]') || codeEl.parentElement, codeEl, groupNodes.length + idx);
+      });
+    });
+
+    // En modo "all", mostramos los más recientes primero
+    if (scope === 'all') {
+      blocks.reverse();
+    }
+
+    return {
+      ok: true,
+      convId,
+      totalMessages: assistantNodes.length,
+      humanMessageCount,
+      streaming: anyStreaming,
+      blocks,
+    };
+  }
+
+  const DOCK_HOST_ID = 'ctm-claude-dock-host';
+  let currentDockPayload = null;
+
+  function detectClaudeTheme() {
+    const root = document.querySelector('.cds-root[data-mode]') || document.querySelector('[data-mode]');
+    const mode = root?.getAttribute('data-mode');
+    return mode === 'light' ? 'light' : 'dark';
+  }
+
+  function findComposerAnchor() {
+    const form = document.querySelector('#dock form[data-composer-card-holder="true"]') ||
+      document.querySelector('form[data-composer-card-holder="true"]');
+    if (form && form.parentElement) {
+      return { parent: form.parentElement, before: form };
+    }
+
+    const composer = document.querySelector('fieldset[data-cds="ChatComposer"]');
+    if (composer && composer.parentElement) {
+      return { parent: composer.parentElement, before: composer };
+    }
+
+    const editor = findClaudeEditor();
+    const fallbackForm = editor?.closest('form');
+    if (fallbackForm && fallbackForm.parentElement) {
+      return { parent: fallbackForm.parentElement, before: fallbackForm };
+    }
+
+    return null;
+  }
+
+  function removeDockBanner() {
+    currentDockPayload = null;
+    const existing = document.getElementById(DOCK_HOST_ID);
+    if (existing) existing.remove();
+  }
+
+  function renderDockBanner(payload) {
+    currentDockPayload = payload;
+    const anchor = findComposerAnchor();
+    if (!anchor) return false;
+
+    let host = document.getElementById(DOCK_HOST_ID);
+    if (!host) {
+      host = document.createElement('div');
+      host.id = DOCK_HOST_ID;
+      host.style.display = 'block';
+      host.style.width = '100%';
+      host.style.maxWidth = 'var(--transcript-width, 48rem)';
+      host.style.margin = '0 auto 8px auto';
+      host.style.padding = '0 4px';
+      host.style.boxSizing = 'border-box';
+      host.style.position = 'relative';
+      host.style.zIndex = '20';
+    }
+
+    if (host.parentElement !== anchor.parent || host.nextElementSibling !== anchor.before) {
+      anchor.parent.insertBefore(host, anchor.before);
+    }
+
+    const shadow = host.shadowRoot || host.attachShadow({ mode: 'open' });
+    const isLight = detectClaudeTheme() === 'light';
+    const kind = payload.kind === 'limit' ? 'limit' : 'confirm';
+
+    const styles = `
+      :host {
+        all: initial;
+        display: block;
+        font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      }
+      * { box-sizing: border-box; }
+      .ctm-banner {
+        border-radius: 16px;
+        border: 1px solid ${isLight ? 'rgba(180, 120, 20, 0.35)' : 'rgba(227, 179, 65, 0.32)'};
+        background: ${isLight ? '#fdfaf3' : '#262522'};
+        color: ${isLight ? '#1f1e1b' : '#ecebe6'};
+        padding: 10px 12px;
+        box-shadow: ${isLight ? '0 4px 16px rgba(0, 0, 0, 0.06)' : '0 6px 20px rgba(0, 0, 0, 0.35)'};
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        animation: ctm-fade-in 0.14s ease-out;
+      }
+      @keyframes ctm-fade-in {
+        from { opacity: 0; transform: translateY(4px); }
+        to { opacity: 1; transform: translateY(0); }
+      }
+      .ctm-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .ctm-title-row {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        min-width: 0;
+        flex-wrap: wrap;
+      }
+      .ctm-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #d99b26;
+        flex-shrink: 0;
+      }
+      .ctm-title {
+        font-size: 12.5px;
+        font-weight: 600;
+        color: ${isLight ? '#1f1e1b' : '#f3f2ed'};
+      }
+      .ctm-pill {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 11px;
+        padding: 1px 7px;
+        border-radius: 999px;
+        background: ${isLight ? 'rgba(217, 155, 38, 0.14)' : 'rgba(217, 155, 38, 0.16)'};
+        border: 1px solid ${isLight ? 'rgba(180, 120, 20, 0.3)' : 'rgba(227, 179, 65, 0.35)'};
+        color: ${isLight ? '#8a5a00' : '#f2cc60'};
+      }
+      .ctm-step {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 11px;
+        color: ${isLight ? '#6b6860' : '#a6a39a'};
+      }
+      .ctm-reason {
+        margin: 0;
+        font-size: 12px;
+        color: ${isLight ? '#57534a' : '#c2bfb6'};
+        line-height: 1.35;
+      }
+      .ctm-cmd {
+        margin: 0;
+        padding: 7px 9px;
+        border-radius: 10px;
+        background: ${isLight ? '#f4f1ea' : '#1a1917'};
+        border: 1px solid ${isLight ? 'rgba(0,0,0,0.08)' : 'rgba(255,255,255,0.08)'};
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 11.5px;
+        line-height: 1.4;
+        color: ${isLight ? '#1e1d1a' : '#e8e6df'};
+        white-space: pre-wrap;
+        word-break: break-word;
+        overflow-wrap: anywhere;
+        max-height: 82px;
+        overflow-y: auto;
+        scrollbar-width: none;
+      }
+      .ctm-cmd::-webkit-scrollbar { display: none; }
+      .ctm-cmd::before {
+        content: "$ ";
+        color: #d97757;
+        font-weight: 700;
+      }
+      .ctm-actions {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .ctm-actions-group {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      button {
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        border-radius: 9px;
+        padding: 5px 11px;
+        cursor: pointer;
+        border: 1px solid transparent;
+        transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+      }
+      button:disabled { opacity: 0.5; cursor: not-allowed; }
+      .btn-primary {
+        background: #d97757;
+        color: #ffffff;
+      }
+      .btn-primary:hover { background: #c96848; }
+      .btn-danger {
+        background: ${isLight ? 'rgba(220, 53, 69, 0.1)' : 'rgba(248, 81, 73, 0.15)'};
+        color: ${isLight ? '#b42318' : '#ff938a'};
+        border-color: ${isLight ? 'rgba(220, 53, 69, 0.3)' : 'rgba(248, 81, 73, 0.35)'};
+      }
+      .btn-danger:hover {
+        background: ${isLight ? 'rgba(220, 53, 69, 0.18)' : 'rgba(248, 81, 73, 0.25)'};
+      }
+      .btn-subtle {
+        background: transparent;
+        color: ${isLight ? '#57534a' : '#c2bfb6'};
+        border-color: ${isLight ? 'rgba(0,0,0,0.14)' : 'rgba(255,255,255,0.14)'};
+      }
+      .btn-subtle:hover {
+        background: ${isLight ? 'rgba(0,0,0,0.05)' : 'rgba(255,255,255,0.07)'};
+        color: ${isLight ? '#1f1e1b' : '#f3f2ed'};
+      }
+    `;
+
+    shadow.innerHTML = '';
+    const styleEl = document.createElement('style');
+    styleEl.textContent = styles;
+    shadow.appendChild(styleEl);
+
+    const card = document.createElement('div');
+    card.className = 'ctm-banner';
+
+    const head = document.createElement('div');
+    head.className = 'ctm-head';
+
+    const titleRow = document.createElement('div');
+    titleRow.className = 'ctm-title-row';
+
+    const dot = document.createElement('span');
+    dot.className = 'ctm-dot';
+    titleRow.appendChild(dot);
+
+    const title = document.createElement('span');
+    title.className = 'ctm-title';
+    title.textContent =
+      kind === 'limit'
+        ? 'ClaudToMachine · Límite de cadena alcanzado'
+        : 'ClaudToMachine · Aprobar comando';
+    titleRow.appendChild(title);
+
+    if (payload.confirmReason) {
+      const pill = document.createElement('span');
+      pill.className = 'ctm-pill';
+      pill.textContent = payload.confirmReason;
+      titleRow.appendChild(pill);
+    }
+
+    head.appendChild(titleRow);
+
+    if (payload.stepLabel) {
+      const step = document.createElement('span');
+      step.className = 'ctm-step';
+      step.textContent = payload.stepLabel;
+      head.appendChild(step);
+    }
+
+    card.appendChild(head);
+
+    if (payload.reason) {
+      const reasonEl = document.createElement('p');
+      reasonEl.className = 'ctm-reason';
+      reasonEl.textContent = payload.reason;
+      card.appendChild(reasonEl);
+    }
+
+    if (payload.command) {
+      const cmdEl = document.createElement('pre');
+      cmdEl.className = 'ctm-cmd';
+      cmdEl.textContent = payload.command;
+      card.appendChild(cmdEl);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'ctm-actions';
+
+    const leftGroup = document.createElement('div');
+    leftGroup.className = 'ctm-actions-group';
+
+    const rightGroup = document.createElement('div');
+    rightGroup.className = 'ctm-actions-group';
+
+    const emitAction = (action) => {
+      chrome.runtime.sendMessage({
+        type: 'CTM_DOCK_ACTION',
+        action,
+        itemId: payload.itemId || null,
+      });
+    };
+
+    if (kind === 'confirm') {
+      const approveBtn = document.createElement('button');
+      approveBtn.type = 'button';
+      approveBtn.className = 'btn-primary';
+      approveBtn.textContent = '✓ Aprobar y ejecutar';
+      approveBtn.addEventListener('click', () => emitAction('approve'));
+
+      const rejectBtn = document.createElement('button');
+      rejectBtn.type = 'button';
+      rejectBtn.className = 'btn-danger';
+      rejectBtn.textContent = '✕ Rechazar';
+      rejectBtn.addEventListener('click', () => emitAction('reject'));
+
+      leftGroup.appendChild(approveBtn);
+      leftGroup.appendChild(rejectBtn);
+    } else {
+      const resumeBtn = document.createElement('button');
+      resumeBtn.type = 'button';
+      resumeBtn.className = 'btn-primary';
+      resumeBtn.textContent = payload.resumeLabel || 'Continuar cadena';
+      resumeBtn.addEventListener('click', () => emitAction('resume'));
+      leftGroup.appendChild(resumeBtn);
+    }
+
+    const pauseBtn = document.createElement('button');
+    pauseBtn.type = 'button';
+    pauseBtn.className = 'btn-subtle';
+    pauseBtn.textContent = 'Pausar';
+    pauseBtn.addEventListener('click', () => emitAction('pause'));
+
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.className = 'btn-subtle';
+    resetBtn.textContent = 'Reset pasos';
+    resetBtn.addEventListener('click', () => emitAction('reset'));
+
+    rightGroup.appendChild(pauseBtn);
+    rightGroup.appendChild(resetBtn);
+
+    actions.appendChild(leftGroup);
+    actions.appendChild(rightGroup);
+    card.appendChild(actions);
+
+    shadow.appendChild(card);
+    return true;
+  }
+
+  function handleMessage(message, _sender, sendResponse) {
+    if (!message || typeof message.type !== 'string') {
+      return;
+    }
+
+    if (message.type === 'CLAUDE_PING') {
+      const editor = findClaudeEditor();
+      const sendBtn = findSendButton();
+      const text = editor ? getEditorText(editor) : '';
+      sendResponse({
+        ok: true,
+        found: Boolean(editor),
+        hasSendButton: Boolean(sendBtn),
+        canSend: Boolean(sendBtn && !isButtonDisabled(sendBtn)),
+        isEmpty: text.length === 0,
+        editorTestId: editor?.getAttribute('data-testid') || null,
+        url: window.location.href,
+      });
+      return;
+    }
+
+    if (message.type === 'CLAUDE_GET_COMMANDS') {
+      const scope = message.scope === 'all' ? 'all' : 'latest';
+      sendResponse(extractClaudeCodeBlocks(scope));
+      return;
+    }
+
+    if (message.type === 'CLAUDE_SHOW_DOCK_BANNER') {
+      const shown = renderDockBanner(message.payload || {});
+      sendResponse({ ok: shown });
+      return;
+    }
+
+    if (message.type === 'CLAUDE_HIDE_DOCK_BANNER') {
+      removeDockBanner();
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (message.type === 'CLAUDE_SEND') {
+      clickSendButton()
+        .then((result) => sendResponse(result))
+        .catch((err) =>
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      return true;
+    }
+
+    if (message.type === 'CLAUDE_INSERT_TEXT') {
+      const text = typeof message.text === 'string' ? message.text : '';
+      if (!text.trim()) {
+        sendResponse({ ok: false, error: 'El texto a insertar está vacío.' });
+        return;
+      }
+      const mode = message.mode === 'replace' ? 'replace' : 'append';
+      const autoSend = Boolean(message.autoSend);
+      insertIntoClaude(text, mode, autoSend)
+        .then((result) => sendResponse(result))
+        .catch((err) =>
+          sendResponse({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      return true;
+    }
+  }
+
+  chrome.runtime.onMessage.addListener(handleMessage);
+  window.__CTM_CLAUDE_CLEANUP__ = () => {
+    removeDockBanner();
+    chrome.runtime.onMessage.removeListener(handleMessage);
+  };
+})();

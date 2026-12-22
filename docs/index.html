@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ClaudToMachine — Puente local entre Claude y tu terminal</title>
+  <meta
+    name="description"
+    content="CLI autocontenida (Bun + React Ink) y extensión de Chrome con panel lateral en vivo para ejecutar comandos [CTM:RUN] sugeridos por Claude y devolver la salida automáticamente al chat."
+  />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('tsureapps_theme_v1');
+        if (saved === 'dark') {
+          document.documentElement.dataset.theme = 'dark';
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body class="layout-editorial">
+  <nav
+    id="ta-org-nav"
+    data-tsureapps-repo="ClaudToMachine"
+    aria-label="Navegación de organización TsureAPPS"
+    style="min-height:38px;border-bottom:1px solid rgba(128,128,128,0.18);display:flex;align-items:center;padding:0 24px;font-size:12.5px;"
+  >
+    <a href="https://tsureapps.github.io/.github/" style="color:inherit;text-decoration:none;font-weight:600;">
+      ← TsureAPPS · Catálogo
+    </a>
+  </nav>
+
+  <header class="topbar">
+    <div class="container topbar__inner">
+      <div class="topbar__left">
+        <a href="#top" class="brand">
+          <img src="./favicon.svg" alt="" class="brand__icon" width="24" height="24" />
+          <span class="brand__name--mono">ClaudToMachine</span>
+        </a>
+        <span class="topbar__divider" aria-hidden="true"></span>
+        <nav class="nav-links" aria-label="Navegación principal">
+          <a href="#instalacion">Instalación</a>
+          <a href="#caracteristicas">Cómo funciona</a>
+          <a href="#protocolo">Protocolo CTM</a>
+          <a href="#referencia">Referencia</a>
+          <a href="#compilacion">Compilación</a>
+        </nav>
+      </div>
+
+      <div class="topbar__actions">
+        <a
+          class="nav-ext"
+          href="https://github.com/TsureAPPS/ClaudToMachine/releases/latest"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          <span class="status-dot"></span>
+          <span data-github-repo="TsureAPPS/ClaudToMachine">Última release</span>
+        </a>
+        <button
+          type="button"
+          id="theme-toggle"
+          class="btn btn--quiet btn--sm"
+          aria-label="Cambiar tema de color"
+        >
+          <span id="theme-toggle-label">Tema oscuro</span>
+        </button>
+        <a
+          class="btn btn--subtle btn--sm"
+          href="https://github.com/TsureAPPS/ClaudToMachine"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          GitHub
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero-band">
+      <div class="container hero--split">
+        <div>
+          <p class="hero__eyebrow">TsureAPPS · Extensiones y CLI</p>
+          <h1 class="hero__title">Ejecuta comandos de Claude en tu máquina y devuelve la respuesta al chat sin copiar ni pegar.</h1>
+          <p class="hero__subtitle">
+            ClaudToMachine une una CLI autocontenida con interfaz React Ink y una extensión de Chrome acoplada como panel lateral mediante un servidor local seguro en <code>127.0.0.1:48731</code>.
+          </p>
+          <div class="hero__cta">
+            <a href="#instalacion" class="btn btn--primary btn--lg">Instalar ahora</a>
+            <a
+              href="https://github.com/TsureAPPS/ClaudToMachine/releases/latest"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn btn--secondary btn--lg"
+            >
+              Ver releases
+            </a>
+          </div>
+        </div>
+
+        <div class="hero-meta">
+          <div class="hero-meta__item">
+            <span class="hero-meta__label">Componentes</span>
+            <span class="hero-meta__value">CLI (Bun + React Ink) · Extensión Chrome MV3 embebida</span>
+          </div>
+          <div class="hero-meta__item">
+            <span class="hero-meta__label">Conexión local</span>
+            <span class="hero-meta__value">Auto-detección 127.0.0.1:48731–48735 + auto-vínculo</span>
+          </div>
+          <div class="hero-meta__item">
+            <span class="hero-meta__label">Seguridad</span>
+            <span class="hero-meta__value">Lectura encadenada · Aprobación nativa para cambios</span>
+          </div>
+          <div class="hero-meta__item">
+            <span class="hero-meta__label">Plataformas</span>
+            <span class="hero-meta__value">Linux x86_64 · Windows x86_64 · Licencia MIT</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="instalacion" class="section section--surface">
+      <div class="container">
+        <div class="section__head">
+          <h2>Instalación rápida</h2>
+          <p>Instala o actualiza el binario a nivel de usuario (sin administrador) y extrae la extensión guiada directamente desde la CLI.</p>
+        </div>
+
+        <div class="surface-card" data-pivot-group data-autodetect-os="true">
+          <div class="pivot-tabs" role="tablist" aria-label="Métodos de instalación">
+            <button class="pivot-tab active" role="tab" aria-selected="true" data-tab="linux">
+              Linux (x86_64)
+            </button>
+            <button class="pivot-tab" role="tab" aria-selected="false" data-tab="windows">
+              Windows (x86_64)
+            </button>
+            <button class="pivot-tab" role="tab" aria-selected="false" data-tab="chrome">
+              Extensión Chrome
+            </button>
+            <button class="pivot-tab" role="tab" aria-selected="false" data-tab="manual">
+              Descarga directa
+            </button>
+          </div>
+
+          <div class="tab-panel active" data-panel="linux" role="tabpanel">
+            <div class="install-step">
+              <div class="step-label">
+                <span>1. Instalar o actualizar la CLI con <code>curl</code></span>
+              </div>
+              <div class="code-box">
+                <pre><code id="cmd-linux">curl -fsSL https://tsureapps.github.io/ClaudToMachine/install.sh | bash</code></pre>
+                <button type="button" class="copy-btn" data-copy="cmd-linux">Copiar</button>
+              </div>
+            </div>
+
+            <div class="install-step">
+              <div class="step-label"><span>2. Extraer la extensión de Chrome (guía paso a paso) e iniciar</span></div>
+              <div class="code-box">
+                <pre><code id="cmd-linux-ext">claudtomachine install-extension
+claudtomachine</code></pre>
+                <button type="button" class="copy-btn" data-copy="cmd-linux-ext">Copiar</button>
+              </div>
+            </div>
+
+            <div class="install-step">
+              <div class="step-label"><span>Desinstalar</span></div>
+              <div class="code-box">
+                <pre><code id="cmd-linux-un">curl -fsSL https://tsureapps.github.io/ClaudToMachine/install.sh | bash -s -- --uninstall</code></pre>
+                <button type="button" class="copy-btn" data-copy="cmd-linux-un">Copiar</button>
+              </div>
+            </div>
+
+            <div class="message-bar" style="margin-top: 1rem;">
+              <span class="message-bar__icon" aria-hidden="true">i</span>
+              <div>
+                <strong>Sin <code>sudo</code>:</strong> instala el binario en <code>~/.local/bin/claudtomachine</code>
+                y añade la ruta a tu perfil de shell (<code>~/.bashrc</code> o <code>~/.zshrc</code>).
+              </div>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="windows" role="tabpanel">
+            <div class="install-step">
+              <div class="step-label"><span>1. Instalar o actualizar en PowerShell</span></div>
+              <div class="code-box">
+                <pre><code id="cmd-win">irm https://tsureapps.github.io/ClaudToMachine/install.ps1 | iex</code></pre>
+                <button type="button" class="copy-btn" data-copy="cmd-win">Copiar</button>
+              </div>
+            </div>
+
+            <div class="install-step">
+              <div class="step-label"><span>Alternativa con <code>curl.exe</code></span></div>
+              <div class="code-box">
+                <pre><code id="cmd-win-curl">curl.exe -fsSL https://tsureapps.github.io/ClaudToMachine/install.ps1 | powershell -NoProfile -ExecutionPolicy Bypass -Command -</code></pre>
+                <button type="button" class="copy-btn" data-copy="cmd-win-curl">Copiar</button>
+              </div>
+            </div>
+
+            <div class="install-step">
+              <div class="step-label"><span>2. Extraer la extensión de Chrome e iniciar</span></div>
+              <div class="code-box">
+                <pre><code id="cmd-win-ext">claudtomachine install-extension --open
+claudtomachine</code></pre>
+                <button type="button" class="copy-btn" data-copy="cmd-win-ext">Copiar</button>
+              </div>
+            </div>
+
+            <div class="message-bar" style="margin-top: 1rem;">
+              <span class="message-bar__icon" aria-hidden="true">i</span>
+              <div>
+                <strong>Sin administrador:</strong> instala en <code>%LOCALAPPDATA%\ClaudToMachine\</code>
+                y actualiza el <code>PATH</code> de usuario automáticamente.
+              </div>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="chrome" role="tabpanel">
+            <div class="install-step">
+              <div class="step-label"><span>Instalación guiada desde la propia CLI (extensión embebida)</span></div>
+              <div class="code-box">
+                <pre><code id="cmd-chrome-steps">claudtomachine install-extension</code></pre>
+                <button type="button" class="copy-btn" data-copy="cmd-chrome-steps">Copiar</button>
+              </div>
+            </div>
+
+            <div class="message-bar" style="margin-top: 1rem;">
+              <span class="message-bar__icon" aria-hidden="true">i</span>
+              <div>
+                <strong>Sin clonar ni descargar zips:</strong> el binario extrae los archivos en una carpeta fija del usuario
+                (<code>~/.local/share/claudtomachine/extension</code> o <code>%LOCALAPPDATA%\ClaudToMachine\extension</code>),
+                copia la ruta al portapapeles y muestra los 4 pasos exactos para cargarla en <code>chrome://extensions</code>.
+                También puedes pulsar la tecla <code>e</code> dentro de la TUI.
+              </div>
+            </div>
+          </div>
+
+          <div class="tab-panel" data-panel="manual" role="tabpanel">
+            <div class="manual-links">
+              <a
+                class="manual-card"
+                href="https://github.com/TsureAPPS/ClaudToMachine/releases/latest/download/claudtomachine-linux-x86_64"
+              >
+                <strong>Linux x86_64 (<code>claudtomachine-linux-x86_64</code>)</strong>
+                <span>Binario ELF autocontenido con extensión embebida</span>
+              </a>
+              <a
+                class="manual-card"
+                href="https://github.com/TsureAPPS/ClaudToMachine/releases/latest/download/claudtomachine-windows-x86_64.exe"
+              >
+                <strong>Windows x86_64 (<code>claudtomachine-windows-x86_64.exe</code>)</strong>
+                <span>Ejecutable portable con extensión embebida</span>
+              </a>
+              <a
+                class="manual-card"
+                href="https://github.com/TsureAPPS/ClaudToMachine/releases/latest/download/claudtomachine-extension.zip"
+              >
+                <strong>Extensión Chrome (<code>claudtomachine-extension.zip</code>)</strong>
+                <span>Paquete Manifest V3 listo para descomprimir</span>
+              </a>
+              <a
+                class="manual-card"
+                href="https://github.com/TsureAPPS/ClaudToMachine/releases/latest/download/SHA256SUMS.txt"
+              >
+                <strong>Sumas de verificación (<code>SHA256SUMS.txt</code>)</strong>
+                <span>Checksums SHA-256 de todos los artefactos</span>
+              </a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="caracteristicas" class="section">
+      <div class="container">
+        <div class="section__head">
+          <h2>Cómo funciona</h2>
+          <p>Popup de control compacto, panel lateral dedicado a la terminal en vivo y tarjeta de aprobación integrada sobre el chat de Claude.</p>
+        </div>
+
+        <div class="modes-grid">
+          <article class="mode-card">
+            <span class="badge badge--info">CLI · React Ink</span>
+            <h3>Servidor local con auto-vínculo</h3>
+            <p>
+              Escucha únicamente en <code>127.0.0.1</code> (puertos <code>48731–48735</code>), valida origen exclusivo de extensión (<code>chrome-extension://</code>) para vincularse sin copiar tokens y muestra historial y aprobaciones en vivo.
+            </p>
+          </article>
+          <article class="mode-card">
+            <span class="badge badge--success">Chrome · Side Panel</span>
+            <h3>Terminal lateral y banner en Claude</h3>
+            <p>
+              El popup controla el puente y las opciones (<em>Auto comando</em>, <em>Auto envío</em> y límite de cadena), mientras la barra lateral muestra solo la terminal en vivo y un banner nativo encima del input de Claude cuando se requiere aprobación.
+            </p>
+          </article>
+        </div>
+
+        <div class="subsection-bar">
+          <h3 class="subsection-title">Detalles de automatización y seguridad</h3>
+          <button class="btn btn--subtle btn--xs" id="toggle-all-docs" data-target="doc-accordion" type="button">
+            Expandir todo
+          </button>
+        </div>
+
+        <div class="doc-accordion" id="doc-accordion">
+          <details class="doc-card" open>
+            <summary class="doc-summary">
+              <div class="doc-summary__main">
+                <span class="doc-cmd">Cadenas y lotes</span>
+                <h4>Ejecución sucesiva con límite y reseteo automático</h4>
+                <p>Soporta varios pasos consecutivos entre turnos y múltiples bloques en una misma respuesta.</p>
+              </div>
+              <span class="doc-chevron" aria-hidden="true"></span>
+            </summary>
+            <div class="doc-body">
+              <p>
+                Cuando Claude responde varios bloques <code>[CTM:RUN]</code> en el mismo mensaje, se ejecutan secuencialmente como un lote y se devuelve un único resultado consolidado. En cadenas multi-turno, un tope configurable (por defecto 5 pasos) y un temporizador de inactividad de 45 segundos evitan bucles y reinician el contador automáticamente.
+              </p>
+            </div>
+          </details>
+
+          <details class="doc-card">
+            <summary class="doc-summary">
+              <div class="doc-summary__main">
+                <span class="doc-cmd">[CTM:RUN confirm]</span>
+                <h4>Pausa inteligente sobre el input de Claude</h4>
+                <p>Las consultas de solo lectura corren en cadena; cualquier cambio pide tu aprobación.</p>
+              </div>
+              <span class="doc-chevron" aria-hidden="true"></span>
+            </summary>
+            <div class="doc-body">
+              <p>
+                Si Claude marca un comando con <code>[CTM:RUN confirm]</code> o el filtro local detecta modificaciones (<code>sudo</code>, <code>rm</code>, gestores de paquetes, <code>systemctl</code>, redirecciones <code>&gt;</code>, <code>sed -i</code>, <code>git push</code>, etc.), la cadena se pausa y aparece una tarjeta nativa encima del input de Claude con botones <strong>Aprobar y ejecutar</strong>, <strong>Rechazar</strong>, <strong>Pausar</strong> y <strong>Reset pasos</strong>.
+              </p>
+            </div>
+          </details>
+
+          <details class="doc-card">
+            <summary class="doc-summary">
+              <div class="doc-summary__main">
+                <span class="doc-cmd">POST /api/pair</span>
+                <h4>Auto-detección sin copiar tokens</h4>
+                <p>Solo acepta orígenes locales de extensión; bloquea sitios web externos con HTTP 403.</p>
+              </div>
+              <span class="doc-chevron" aria-hidden="true"></span>
+            </summary>
+            <div class="doc-body">
+              <p>
+                Al iniciar la CLI, la extensión detecta automáticamente el puerto activo y obtiene el token de sesión vía <code>POST /api/pair</code> (protegido por cabecera <code>Origin: chrome-extension://</code>). Si prefieres exigir token manual, ejecuta <code>claudtomachine --strict-token</code>.
+              </p>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <section id="protocolo" class="section section--surface">
+      <div class="container">
+        <div class="section__head">
+          <h2>Protocolo estándar <code>[CTM:RUN]</code></h2>
+          <p>El botón <strong>Insertar prompt CTM</strong> configura automáticamente a Claude con tu sistema operativo y shell reales para usar esta estructura:</p>
+        </div>
+
+        <div class="code-box">
+          <pre><code id="cmd-protocol">[CTM:RUN]
+Motivo: Consultar memoria RAM disponible y versión del kernel.
+```bash
+uname -a &amp;&amp; free -h
+```
+[/CTM:RUN]
+
+# Para comandos que modifican el sistema:
+[CTM:RUN confirm]
+Motivo: Guardar reporte en /tmp/diagnostico.txt
+```bash
+uname -a &gt; /tmp/diagnostico.txt
+```
+[/CTM:RUN]</code></pre>
+          <button type="button" class="copy-btn" data-copy="cmd-protocol">Copiar</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="referencia" class="section">
+      <div class="container">
+        <div class="section__head">
+          <h2>Referencia rápida de la CLI</h2>
+          <p>Comandos, opciones principales y atajos dentro de la interfaz React Ink.</p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="fluent-table">
+            <thead>
+              <tr>
+                <th>Elemento</th>
+                <th>Uso / Valor</th>
+                <th>Descripción</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Instalar extensión</td>
+                <td><code>claudtomachine install-extension</code></td>
+                <td>Extrae/actualiza la extensión embebida, copia la ruta y muestra la guía paso a paso (<code>--open</code> abre la carpeta).</td>
+              </tr>
+              <tr>
+                <td>Puerto local</td>
+                <td><code>--port 48731</code></td>
+                <td>Puerto alto en <code>127.0.0.1</code> donde escucha la CLI.</td>
+              </tr>
+              <tr>
+                <td>Modo automático</td>
+                <td><code>--auto</code></td>
+                <td>Ejecuta comandos sin pedir confirmación manual <code>y/n</code> en la terminal.</td>
+              </tr>
+              <tr>
+                <td>Token estricto</td>
+                <td><code>--strict-token</code></td>
+                <td>Desactiva la auto-vinculación (<code>/api/pair</code>) y exige pegar el token a mano.</td>
+              </tr>
+              <tr>
+                <td>Directorio base</td>
+                <td><code>--cwd &lt;ruta&gt;</code></td>
+                <td>Directorio inicial donde se ejecutan los comandos recibidos.</td>
+              </tr>
+              <tr>
+                <td>Modo sin TUI</td>
+                <td><code>--headless</code></td>
+                <td>Arranca el servidor con salida por consola estándar para scripts o pruebas.</td>
+              </tr>
+              <tr>
+                <td>Teclas TUI</td>
+                <td><code>y</code> / <code>n</code> / <code>a</code> / <code>e</code> / <code>c</code> / <code>q</code></td>
+                <td>Aprobar, rechazar, alternar Auto/Confirmar, guía de extensión, copiar token y salir.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="compilacion" class="section section--surface">
+      <div class="container">
+        <div class="section__head">
+          <h2>Compilar desde código fuente</h2>
+          <p>Requiere Bun (&gt;= 1.1). El script de build embebe automáticamente <code>extension/</code> antes de compilar.</p>
+        </div>
+
+        <div class="code-box">
+          <pre><code id="cmd-build">git clone https://github.com/TsureAPPS/ClaudToMachine.git
+cd ClaudToMachine/cli
+bun install
+bun run dev
+# Compilar binario autocontenido (local o Linux + Windows):
+bun run build
+bun run build:all</code></pre>
+          <button type="button" class="copy-btn" data-copy="cmd-build">Copiar</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer__inner">
+      <p><strong>ClaudToMachine</strong> · TsureAPPS · Licencia MIT</p>
+      <div class="footer__links">
+        <a href="https://tsureapps.github.io/.github/">Catálogo TsureAPPS</a>
+        <a href="#instalacion">Instalación</a>
+        <a href="https://github.com/TsureAPPS/ClaudToMachine/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/TsureAPPS/ClaudToMachine" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="https://tsureapps.github.io/.github/org-nav.js" defer></script>
+  <script src="./ui.js"></script>
+</body>
+</html>

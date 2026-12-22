@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="ClaudToMachine">
+  <rect width="64" height="64" rx="14" fill="#141619" />
+  <rect x="8" y="10" width="48" height="44" rx="8" fill="#1e2228" stroke="#3d424a" stroke-width="2" />
+  <line x1="8" y1="21" x2="56" y2="21" stroke="#3d424a" stroke-width="2" />
+  <circle cx="15.5" cy="15.5" r="2.2" fill="#3d424a" />
+  <circle cx="23" cy="15.5" r="2.2" fill="#3d424a" />
+  <circle cx="48.5" cy="15.5" r="2.5" fill="#2899f5" />
+  <path d="M17 31 L25 37.5 L17 44" fill="none" stroke="#ffffff" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round" />
+  <line x1="29" y1="44" x2="39" y2="44" stroke="#2899f5" stroke-width="3.6" stroke-linecap="round" />
+  <path d="M42 33 L48 33 M45.5 29.5 L49 33 L45.5 36.5" fill="none" stroke="#2899f5" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

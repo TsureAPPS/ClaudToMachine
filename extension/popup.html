@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ClaudToMachine — Control</title>
+  <link rel="stylesheet" href="./popup.css" />
+</head>
+<body class="is-popup">
+  <div class="app app--compact">
+    <header class="header">
+      <div class="brand">
+        <img src="./icons/icon48.png" alt="" class="brand__icon" width="20" height="20" />
+        <div>
+          <h1 class="brand__title">ClaudToMachine</h1>
+          <p class="brand__sub">Puente y opciones</p>
+        </div>
+      </div>
+
+      <div class="header__right">
+        <span id="conn-badge" class="badge badge--idle">Detectando...</span>
+        <button id="open-sidepanel-btn" type="button" class="btn btn--primary btn--xs" title="Abrir la Terminal en vivo en el panel lateral de Chrome">
+          Terminal ⇥
+        </button>
+      </div>
+    </header>
+
+    <!-- Sección 1: Puente local (compacta) -->
+    <section class="card card--tight">
+      <div class="card__head card__head--tight">
+        <span class="card__title">Puente local</span>
+        <div class="bridge-controls">
+          <label class="switch" title="Ejecuta comandos en la CLI sin pedir confirmación y/n en la terminal">
+            <input id="auto-approve-toggle" type="checkbox" />
+            <span class="switch__track" aria-hidden="true"></span>
+            <span class="switch__label">Auto-aprobar</span>
+          </label>
+          <button id="detect-btn" type="button" class="btn btn--secondary btn--xs">Detectar</button>
+        </div>
+      </div>
+
+      <div id="env-info" class="env-info env-info--compact">
+        Buscando <code>claudtomachine</code> en <code>48731–48735</code>...
+      </div>
+
+      <details id="advanced-details" class="advanced-box">
+        <summary>Ajustes avanzados (puerto, cwd o token)</summary>
+        <div class="advanced-box__body">
+          <div class="conn-grid">
+            <label class="field field--port">
+              <span>Puerto</span>
+              <input id="port-input" type="number" min="1024" max="65535" value="48731" />
+            </label>
+
+            <label class="field field--token">
+              <span>Token (auto-vinculado)</span>
+              <div class="token-wrap">
+                <input id="token-input" type="password" placeholder="Auto-vinculado" autocomplete="off" spellcheck="false" />
+                <button id="toggle-token-btn" type="button" class="btn btn--ghost btn--xs">Ver</button>
+              </div>
+            </label>
+          </div>
+
+          <label class="field" style="margin-top: 6px;">
+            <span>Directorio de trabajo (cwd)</span>
+            <input id="cwd-input" type="text" placeholder="Vacío = directorio actual de la CLI" spellcheck="false" />
+          </label>
+        </div>
+      </details>
+    </section>
+
+    <!-- Sección 2: Opciones de automatización (compacta) -->
+    <section class="card card--tight">
+      <div class="card__head card__head--tight">
+        <span class="card__title">Opciones de automatización</span>
+        <span id="claude-tab-badge" class="badge badge--idle">Verificando...</span>
+      </div>
+
+      <div class="prompt-row">
+        <button id="send-prompt-btn" type="button" class="btn btn--primary btn--sm prompt-row__main" disabled title="Inserta y envía el protocolo [CTM:RUN] en el chat activo de Claude">
+          Insertar prompt CTM
+        </button>
+        <button id="copy-prompt-btn" type="button" class="btn btn--secondary btn--sm" title="Copiar el prompt estándar al portapapeles">
+          Copiar
+        </button>
+      </div>
+
+      <div class="options-list options-list--compact">
+        <label class="option-row option-row--compact">
+          <div class="option-row__text">
+            <strong>Auto comando</strong>
+            <span>Ejecuta nuevos bloques <code>[CTM:RUN]</code></span>
+          </div>
+          <span class="switch">
+            <input id="auto-command-toggle" type="checkbox" checked />
+            <span class="switch__track" aria-hidden="true"></span>
+            <span id="auto-command-state" class="switch__state">Activado</span>
+          </span>
+        </label>
+
+        <label class="option-row option-row--compact">
+          <div class="option-row__text">
+            <strong>Auto envío</strong>
+            <span>Devuelve la salida al chat automáticamente</span>
+          </div>
+          <span class="switch">
+            <input id="auto-send-toggle" type="checkbox" checked />
+            <span class="switch__track" aria-hidden="true"></span>
+            <span id="auto-send-state" class="switch__state">Activado</span>
+          </span>
+        </label>
+
+        <div class="option-row option-row--compact option-row--inline">
+          <div class="option-row__text">
+            <strong>Límite de cadena</strong>
+            <span>Pasos seguidos (pausa cambios/escritura)</span>
+          </div>
+          <input id="max-chain-input" class="chain-limit-input" type="number" min="1" max="20" value="5" />
+        </div>
+      </div>
+
+      <div id="status-line" class="status-line" role="status" aria-live="polite"></div>
+    </section>
+  </div>
+
+  <script src="./shared.js"></script>
+  <script src="./popup.js"></script>
+</body>
+</html>

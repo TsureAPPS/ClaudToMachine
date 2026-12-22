@@ -1,0 +1,47 @@
+{
+  "manifest_version": 3,
+  "name": "ClaudToMachine",
+  "short_name": "ClaudToMachine",
+  "version": "0.2.0",
+  "description": "Puente local entre Claude y tu terminal: detecta bloques [CTM:RUN], los ejecuta en tu CLI y devuelve la respuesta al chat.",
+  "permissions": [
+    "storage",
+    "clipboardWrite",
+    "sidePanel",
+    "tabs",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "https://claude.ai/*"
+  ],
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://claude.ai/*"
+      ],
+      "js": [
+        "content-claude.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "ClaudToMachine — Consola de pruebas",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
