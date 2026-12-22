@@ -57,6 +57,7 @@ let remoteActiveScanTimer = null;
 let cliWsConnecting = false;
 let lastRemotePushKey = '';
 let isScanningRemoteTab = false;
+let cliSessionAutoApprove = false;
 
 // ===========================================================================
 // Persistencia de sesión (sobrevive suspensión del Service Worker en MV3)
@@ -798,6 +799,20 @@ async function handleCliWsMessage(rawText) {
     return;
   }
 
+  if (msg.type === 'cli_auto_approve_sync') {
+    const nextEnabled = Boolean(msg.enabled);
+    cliSessionAutoApprove = nextEnabled;
+    if (nextEnabled) {
+      // Aprobar inmediatamente cualquier item pendiente en confirmación en Chrome
+      const pendingConfirms = feedItems.filter((item) => item.status === 'confirm');
+      for (const item of pendingConfirms) {
+        approveConfirmItem(item);
+      }
+    }
+    broadcastState({ persist: false });
+    return;
+  }
+
   if (msg.type === 'remote_dock_action') {
     await handleDockActionPayload(msg.action, msg.itemId || null);
     pushRemoteClaudeStateToCli(true);
@@ -881,6 +896,7 @@ async function ensureCliWebSocket() {
         stopRemoteActiveScanLoop();
         cliWs = null;
         isConnected = false;
+        cliSessionAutoApprove = false;
         lastRemotePushKey = '';
         scheduleCliWsReconnect(2500);
       }
@@ -1377,7 +1393,7 @@ async function processBatchQueue() {
           continue;
         }
 
-        if (item.needsConfirm && !item.approvedByUser) {
+        if (item.needsConfirm && !item.approvedByUser && !cliSessionAutoApprove) {
           item.status = 'confirm';
           batch.pausedForConfirm = true;
           chainPausedReason = 'confirm';

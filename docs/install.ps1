@@ -31,7 +31,8 @@ $RepoSlug = "TsureAPPS/ClaudToMachine"
 $AppName = "ClaudToMachine"
 $AppComment = "Puente local entre Chrome y tu terminal para ejecutar comandos de Claude"
 $AssetName = "claudtomachine-windows-x86_64.exe"
-$InstalledExeName = "claudtomachine.exe"
+$InstalledExeName = "claudia.exe"
+$LegacyExeName = "claudtomachine.exe"
 
 if (-not $Force -and ($env:CTM_FORCE -eq "1" -or $env:CTM_FORCE -eq "true")) { $Force = $true }
 if (-not $NoShortcut -and ($env:CTM_NO_SHORTCUT -eq "1" -or $env:CTM_NO_SHORTCUT -eq "true")) { $NoShortcut = $true }
@@ -48,6 +49,7 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
 }
 
 $BinDest = Join-Path $InstallDir $InstalledExeName
+$LegacyBinDest = Join-Path $InstallDir $LegacyExeName
 $VersionFile = Join-Path $InstallDir "version.txt"
 $StartMenuShortcut = Join-Path ([Environment]::GetFolderPath("Programs")) "$AppName.lnk"
 $DesktopShortcutPath = Join-Path ([Environment]::GetFolderPath("Desktop")) "$AppName.lnk"
@@ -118,7 +120,7 @@ function New-AppShortcut([string]$ShortcutPath, [string]$TargetExe, [string]$Wor
 }
 
 if ($Uninstall) {
-    foreach ($file in @($BinDest, $VersionFile, $StartMenuShortcut, $DesktopShortcutPath)) {
+    foreach ($file in @($BinDest, $LegacyBinDest, $VersionFile, $StartMenuShortcut, $DesktopShortcutPath)) {
         if (Test-Path $file) { Remove-Item -Force $file -ErrorAction SilentlyContinue }
     }
     if ((Test-Path $InstallDir) -and ((Get-ChildItem -Force $InstallDir | Measure-Object).Count -eq 0)) {
@@ -207,6 +209,7 @@ try {
     if (Test-Path $BackupFile) { Remove-Item -Force $BackupFile -ErrorAction SilentlyContinue }
     if (Test-Path $BinDest) { Move-Item -Force $BinDest $BackupFile }
     Move-Item -Force $TmpFile $BinDest
+    if (Test-Path $LegacyBinDest) { Remove-Item -Force $LegacyBinDest -ErrorAction SilentlyContinue }
     if (Test-Path $BackupFile) { Remove-Item -Force $BackupFile -ErrorAction SilentlyContinue }
 } finally {
     if (Test-Path $TmpFile) { Remove-Item -Force $TmpFile -ErrorAction SilentlyContinue }
@@ -231,5 +234,5 @@ if (-not $NoShortcut -and $DesktopShortcut) {
     }
 }
 
-Write-Host "-> Listo. Ejecuta 'claudtomachine install-extension --open' para instalar la extension en Chrome" -ForegroundColor Gray
-Write-Host "   y luego 'claudtomachine' para iniciar el servidor local." -ForegroundColor Gray
+Write-Host "-> Listo. Ejecuta 'claudia' para iniciar el chat/servidor local (escribe /extencion dentro para instalar la extension)." -ForegroundColor Gray
+Write-Host "   (Tambien disponible 'claudia install-extension --open' y 'claudia mcp'.)" -ForegroundColor Gray

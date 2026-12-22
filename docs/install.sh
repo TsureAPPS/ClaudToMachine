@@ -11,14 +11,15 @@ set -euo pipefail
 
 REPO_SLUG="TsureAPPS/ClaudToMachine"
 APP_NAME="ClaudToMachine"
-BIN_NAME="claudtomachine"
+BIN_NAME="claudia"
+LEGACY_BIN_NAME="claudtomachine"
 ASSET_NAME="claudtomachine-linux-x86_64"
 APP_COMMENT="Puente local entre Chrome y tu terminal para ejecutar comandos de Claude"
 IS_GUI_APP="0"
 
 INSTALL_DIR="${CTM_INSTALL_DIR:-$HOME/.local/bin}"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
-APP_DATA_DIR="${DATA_DIR}/${BIN_NAME}"
+APP_DATA_DIR="${DATA_DIR}/claudtomachine"
 VERSION_FILE="${APP_DATA_DIR}/version"
 DESKTOP_FILE="${DATA_DIR}/applications/${BIN_NAME}.desktop"
 ICON_FILE="${DATA_DIR}/icons/hicolor/scalable/apps/${BIN_NAME}.svg"
@@ -58,10 +59,11 @@ while [[ $# -gt 0 ]]; do
 done
 
 BIN_DEST="${INSTALL_DIR}/${BIN_NAME}"
+LEGACY_BIN_DEST="${INSTALL_DIR}/${LEGACY_BIN_NAME}"
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
   removed=0
-  for target in "$BIN_DEST" "$DESKTOP_FILE" "$ICON_FILE" "$VERSION_FILE"; do
+  for target in "$BIN_DEST" "$LEGACY_BIN_DEST" "$DESKTOP_FILE" "$ICON_FILE" "$VERSION_FILE"; do
     if [[ -e "$target" || -L "$target" ]]; then
       rm -f "$target"
       removed=1
@@ -214,6 +216,7 @@ fi
 
 chmod 755 "$TMP_FILE"
 mv -f "$TMP_FILE" "$BIN_DEST"
+ln -sf "$BIN_DEST" "$LEGACY_BIN_DEST" 2>/dev/null || true
 trap - EXIT
 
 if [[ -n "$LATEST_TAG" ]]; then
@@ -228,5 +231,5 @@ fi
 
 install_desktop_entry
 ensure_shell_path
-echo "→ Listo. Ejecuta '${BIN_NAME} install-extension' para instalar la extension en Chrome"
-echo "  y luego '${BIN_NAME}' para iniciar el servidor local."
+echo "→ Listo. Ejecuta '${BIN_NAME}' para iniciar el chat/servidor (escribe /extencion dentro para instalar la extension en Chrome)."
+echo "  (También disponible '${BIN_NAME} install-extension' y '${BIN_NAME} mcp'.)"

@@ -523,7 +523,7 @@ export function buildMcpStdioConfigSnippet(): string {
     {
       mcpServers: {
         claudtomachine: {
-          command: 'claudtomachine',
+          command: 'claudia',
           args: ['mcp'],
         },
       },

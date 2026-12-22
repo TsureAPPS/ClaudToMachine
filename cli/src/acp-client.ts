@@ -8,6 +8,7 @@ import {
   type AcpPermissionOption,
   type AcpTaskRecord,
   type AcpToolTrace,
+  type TimedAutoApproveMode,
 } from './types.ts';
 
 const MAX_TASKS = 25;
@@ -95,11 +96,13 @@ export interface AcpAgentController {
     source?: string;
     maxToolCalls?: number;
     stallTimeoutMs?: number;
+    autoApprovePermissions?: boolean;
   }): Promise<AcpDelegateResult>;
   respondPermission(optionIdOrAction: string): boolean;
   cancelActiveTask(reason?: string): void;
   toggleAutoApprovePermissions(): boolean;
   setAutoApprovePermissions(enabled: boolean): boolean;
+  setAutoApproveMode(mode: TimedAutoApproveMode): TimedAutoApproveMode;
   setModel(modelValue: string): Promise<boolean>;
   cycleModel(): Promise<string | null>;
   clearTasks(): void;
@@ -189,7 +192,9 @@ export function createAcpAgentManager(initialCwd: string): AcpAgentController {
   let agentName = '';
   let agentVersion = '';
   let sessionId: string | null = null;
-  let autoApprovePermissions = false;
+  let autoApproveMode: TimedAutoApproveMode = 'none';
+  let autoApproveExpiresAt: number | null = null;
+  let autoApproveTimer: ReturnType<typeof setTimeout> | null = null;
   let maxToolCalls = DEFAULT_MAX_TOOL_CALLS;
   let stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS;
   let currentModel: string | null = null;
@@ -217,6 +222,7 @@ export function createAcpAgentManager(initialCwd: string): AcpAgentController {
 
   // Watchdog anti-ciclos por tarea activa
   let activeTaskAbortReason: { status: 'loop_detected' | 'stalled' | 'cancelled'; diagnostic: string } | null = null;
+  let activeTaskAutoApprove = false;
   let activeMaxToolsForTask = DEFAULT_MAX_TOOL_CALLS;
   let activeStallMsForTask = DEFAULT_STALL_TIMEOUT_MS;
   let lastActivityEpoch = 0;
@@ -233,7 +239,57 @@ export function createAcpAgentManager(initialCwd: string): AcpAgentController {
     return status;
   }
 
+  function clearAutoApproveTimer(): void {
+    if (autoApproveTimer) {
+      clearTimeout(autoApproveTimer);
+      autoApproveTimer = null;
+    }
+  }
+
+  function isAutoApproveActive(): boolean {
+    if (autoApproveMode === 'always') return true;
+    if (autoApproveMode === 'none') return false;
+    if (autoApproveExpiresAt !== null && Date.now() < autoApproveExpiresAt) {
+      return true;
+    }
+    autoApproveMode = 'none';
+    autoApproveExpiresAt = null;
+    clearAutoApproveTimer();
+    return false;
+  }
+
+  function setAutoApproveMode(nextMode: TimedAutoApproveMode): TimedAutoApproveMode {
+    clearAutoApproveTimer();
+    autoApproveMode = nextMode;
+    autoApproveExpiresAt = null;
+
+    const durationMap: Record<Exclude<TimedAutoApproveMode, 'none' | 'always'>, number> = {
+      '10m': 10 * 60_000,
+      '30m': 30 * 60_000,
+      '1h': 60 * 60_000,
+    };
+
+    if (nextMode === '10m' || nextMode === '30m' || nextMode === '1h') {
+      const ms = durationMap[nextMode];
+      autoApproveExpiresAt = Date.now() + ms;
+      autoApproveTimer = setTimeout(() => {
+        autoApproveTimer = null;
+        autoApproveMode = 'none';
+        autoApproveExpiresAt = null;
+        emit();
+      }, ms);
+    }
+
+    if (nextMode !== 'none' && pendingPermissionWaiter) {
+      respondPermission('allow');
+    } else {
+      emit();
+    }
+    return autoApproveMode;
+  }
+
   function getSnapshot(): AcpAgentSnapshot {
+    const autoActive = isAutoApproveActive();
     return {
       status,
       preset,
@@ -243,7 +299,12 @@ export function createAcpAgentManager(initialCwd: string): AcpAgentController {
       agentVersion,
       sessionId,
       cwd,
-      autoApprovePermissions,
+      autoApprovePermissions: autoActive,
+      autoApproveMode: autoActive ? autoApproveMode : 'none',
+      autoApproveExpiresAt:
+        autoApproveExpiresAt !== null && Date.now() < autoApproveExpiresAt
+          ? new Date(autoApproveExpiresAt).toISOString()
+          : null,
       maxToolCalls,
       stallTimeoutMs,
       currentModel,
@@ -397,7 +458,7 @@ export function createAcpAgentManager(initialCwd: string): AcpAgentController {
         kind: typeof o.kind === 'string' ? o.kind : undefined,
       }));
 
-    if (autoApprovePermissions) {
+    if (isAutoApproveActive() || activeTaskAutoApprove) {
       const allowId = pickPreferredOptionId(options, true);
       writeRpc({
         jsonrpc: '2.0',
@@ -787,6 +848,7 @@ export function createAcpAgentManager(initialCwd: string): AcpAgentController {
   }
 
   function disconnect(): void {
+    clearAutoApproveTimer();
     cleanupProcess();
   }
 
@@ -795,6 +857,7 @@ export function createAcpAgentManager(initialCwd: string): AcpAgentController {
     source?: string;
     maxToolCalls?: number;
     stallTimeoutMs?: number;
+    autoApprovePermissions?: boolean;
   }): Promise<AcpDelegateResult> {
     const cleanPrompt = params.prompt.trim();
     const taskId = `acp_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
@@ -858,6 +921,7 @@ export function createAcpAgentManager(initialCwd: string): AcpAgentController {
     activeOutput = '';
     activeStartedAt = new Date(startedMs).toISOString();
     activeTaskAbortReason = null;
+    activeTaskAutoApprove = Boolean(params.autoApprovePermissions);
     activeMaxToolsForTask = params.maxToolCalls ?? maxToolCalls;
     activeStallMsForTask = params.stallTimeoutMs ?? stallTimeoutMs;
     recentFingerprints.length = 0;
@@ -986,6 +1050,7 @@ export function createAcpAgentManager(initialCwd: string): AcpAgentController {
     } finally {
       stopWatchdog();
       activeTaskId = null;
+      activeTaskAutoApprove = false;
       activeToolTitle = '';
       activeStartedAt = null;
       pendingPermissionWaiter = null;
@@ -1079,23 +1144,15 @@ export function createAcpAgentManager(initialCwd: string): AcpAgentController {
     respondPermission,
     cancelActiveTask,
     toggleAutoApprovePermissions() {
-      autoApprovePermissions = !autoApprovePermissions;
-      if (autoApprovePermissions && pendingPermissionWaiter) {
-        respondPermission('allow');
-      } else {
-        emit();
-      }
-      return autoApprovePermissions;
+      const next: TimedAutoApproveMode = isAutoApproveActive() ? 'none' : 'always';
+      setAutoApproveMode(next);
+      return next !== 'none';
     },
     setAutoApprovePermissions(enabled: boolean) {
-      autoApprovePermissions = Boolean(enabled);
-      if (autoApprovePermissions && pendingPermissionWaiter) {
-        respondPermission('allow');
-      } else {
-        emit();
-      }
-      return autoApprovePermissions;
+      setAutoApproveMode(enabled ? 'always' : 'none');
+      return enabled;
     },
+    setAutoApproveMode,
     setModel,
     cycleModel,
     clearTasks() {

@@ -19,6 +19,7 @@ import {
   APP_VERSION,
   type BridgeSnapshot,
   type CommandJob,
+  type McpAutoApproveMode,
   type TuiMode,
 } from './types.ts';
 
@@ -55,49 +56,93 @@ const LOGO_WIDE = [
   '█▄▄ █▄▄ █▀█ █▄█ █▄▀    █  █▄█   █ ▀ █ █▀█ █▄▄ █▀█ █ █ ▀█ ██▄',
 ];
 
-const MENU_OPTIONS: Array<{
+const CONFIG_OPTIONS: Array<{
   key: string;
-  mode: Exclude<TuiMode, 'menu'>;
+  action: 'mcp' | 'agent' | 'logs' | 'install' | 'toggle_auto';
   title: string;
   subtitle: string;
   tag: string;
 }> = [
   {
     key: '1',
-    mode: 'install',
-    title: 'Instalar extensión Chrome',
-    subtitle: 'Extrae o actualiza los archivos embebidos y abre la guía paso a paso',
-    tag: 'setup',
-  },
-  {
-    key: '2',
-    mode: 'logs',
-    title: 'Modo Log Listening',
-    subtitle: 'Monitor del puente local, aprobaciones manuales y salidas en vivo',
-    tag: 'monitor',
-  },
-  {
-    key: '3',
-    mode: 'remote',
-    title: 'Modo Remote Web',
-    subtitle: 'Terminal interactiva conectada al chat abierto de Claude + ejecución [CTM:RUN]',
-    tag: 'chat',
-  },
-  {
-    key: '4',
-    mode: 'mcp',
-    title: 'Modo MCP',
-    subtitle: 'Expone herramientas MCP (stdio y HTTP) para que otra IA envíe tareas y comandos',
+    action: 'mcp',
+    title: 'Configurar MCP',
+    subtitle: 'Servidor MCP (stdio y HTTP), token Bearer, herramientas expuestas y JSON copiable',
     tag: 'mcp',
   },
   {
-    key: '5',
-    mode: 'agent',
-    title: 'Modo Agente ACP',
-    subtitle: 'Conecta una IA de terminal (OpenCode/ACP) para delegar tareas con control de permisos y ciclos',
+    key: '2',
+    action: 'agent',
+    title: 'Configurar ACP (Agente IA)',
+    subtitle: 'Conecta OpenCode / Antigravity (agy) / personalizado, elige modelo y watchdog anti-ciclos',
     tag: 'acp',
   },
+  {
+    key: '3',
+    action: 'logs',
+    title: 'Panel Log Listening',
+    subtitle: 'Monitor clásico del servidor local, historial completo de comandos y salidas',
+    tag: 'log',
+  },
+  {
+    key: '4',
+    action: 'install',
+    title: 'Instalar / actualizar extensión Chrome',
+    subtitle: 'Extrae la extensión embebida, copia la ruta y muestra la guía paso a paso',
+    tag: 'ext',
+  },
+  {
+    key: '5',
+    action: 'toggle_auto',
+    title: 'Auto Approve CLI (Claude)',
+    subtitle: 'Elige None, Always (sesión), 10 min, 30 min o 1h para ejecutar sin pausar',
+    tag: 'auto',
+  },
 ];
+
+const SLASH_COMMANDS: Array<{
+  command: string;
+  aliases?: string[];
+  description: string;
+}> = [
+  { command: '/config', aliases: ['/menu'], description: 'Abrir menú de configuración (MCP, ACP, LOG)' },
+  { command: '/log', aliases: ['/logs'], description: 'Cambiar al panel de Log Listening' },
+  { command: '/extencion', aliases: ['/extension', '/ext', '/install'], description: 'Extraer extensión y abrir guía paso a paso' },
+  { command: '/help', description: 'Mostrar ayuda y atajos disponibles' },
+  { command: '/prompt', description: 'Enviar protocolo [CTM:RUN] + [CTM:DELEGATE] a Claude' },
+  { command: '/auto', description: 'Alternar modo AUTO / CONFIRMAR' },
+  { command: '/sync', description: 'Forzar sincronización con la pestaña de Claude' },
+  { command: '/clear', description: 'Limpiar la vista local del chat' },
+  { command: '/resume', description: 'Reanudar cadena pausada por límite' },
+  { command: '/reset', description: 'Reiniciar contador de pasos de cadena' },
+  { command: '/stop', aliases: ['/pause'], description: 'Pausar cadena automática' },
+  { command: '/quit', aliases: ['/exit'], description: 'Detener servidor y salir' },
+];
+
+const MCP_AUTO_APPROVE_OPTIONS: Array<{
+  mode: McpAutoApproveMode;
+  label: string;
+}> = [
+  { mode: 'none', label: 'None' },
+  { mode: 'always', label: 'Always' },
+  { mode: '10m', label: '10 min' },
+  { mode: '30m', label: '30 min' },
+  { mode: '1h', label: '1h' },
+];
+
+function formatRemainingTime(expiresAtIso: string | null, nowMs: number): string {
+  if (!expiresAtIso) return '';
+  const diffSec = Math.max(0, Math.ceil((Date.parse(expiresAtIso) - nowMs) / 1000));
+  if (diffSec <= 0) return 'expirado';
+  const mins = Math.floor(diffSec / 60);
+  const secs = diffSec % 60;
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return `${hrs}h ${String(remMins).padStart(2, '0')}m`;
+  }
+  return `${mins}m ${String(secs).padStart(2, '0')}s`;
+}
 
 function formatTime(iso: string): string {
   try {
@@ -335,7 +380,7 @@ function buildRemoteTranscriptLines(
 
 export function ClaudToMachineApp({
   controller,
-  initialMode = 'menu',
+  initialMode = 'remote',
 }: AppProps): React.ReactElement {
   const { exit } = useApp();
   const { stdout } = useStdout();
@@ -347,8 +392,10 @@ export function ClaudToMachineApp({
 
   const [snapshot, setSnapshot] = useState<BridgeSnapshot>(() => controller.getSnapshot());
   const [mode, setMode] = useState<TuiMode>(initialMode);
-  const [menuIndex, setMenuIndex] = useState<number>(0);
-  const [notice, setNotice] = useState<string>('Listo');
+  const [configIndex, setConfigIndex] = useState<number>(0);
+  const [notice, setNotice] = useState<string>('Listo · escribe / para comandos o tu mensaje para Claude');
+  const [helpOpen, setHelpOpen] = useState<boolean>(false);
+  const [slashIndex, setSlashIndex] = useState<number>(0);
 
   // Estado del instalador de extensión
   const [extensionGuide, setExtensionGuide] = useState<ExtensionInstallResult | null>(null);
@@ -366,6 +413,8 @@ export function ClaudToMachineApp({
   const [loadingStartedAt, setLoadingStartedAt] = useState<number | null>(null);
   const [approvalChoice, setApprovalChoice] = useState<0 | 1>(0);
   const [mcpViewTab, setMcpViewTab] = useState<'tools' | 'config'>('tools');
+  const [mcpAutoIndex, setMcpAutoIndex] = useState<number>(0);
+  const [clockNow, setClockNow] = useState<number>(() => Date.now());
   const [acpPermChoice, setAcpPermChoice] = useState<number>(0);
   const [acpInputOpen, setAcpInputOpen] = useState<boolean>(false);
   const [acpInputText, setAcpInputText] = useState<string>('');
@@ -376,6 +425,10 @@ export function ClaudToMachineApp({
   const [acpAgentIndex, setAcpAgentIndex] = useState<number>(0);
   const [acpCustomCmdOpen, setAcpCustomCmdOpen] = useState<boolean>(false);
   const [acpCustomCmdText, setAcpCustomCmdText] = useState<string>('');
+  const [acpAutoPickerOpen, setAcpAutoPickerOpen] = useState<boolean>(false);
+  const [acpAutoIndex, setAcpAutoIndex] = useState<number>(0);
+  const [cliAutoPickerOpen, setCliAutoPickerOpen] = useState<boolean>(false);
+  const [cliAutoIndex, setCliAutoIndex] = useState<number>(0);
 
   useEffect(() => {
     return controller.subscribe((next) => {
@@ -447,27 +500,32 @@ export function ClaudToMachineApp({
 
   const openMode = (next: TuiMode) => {
     setMode(next);
+    setHelpOpen(false);
     if (next === 'install') {
       if (!extensionGuide) {
         triggerInstallExtension();
       } else {
-        setNotice('Guía de extensión Chrome');
+        setNotice('Guía de extensión Chrome · Esc vuelve al chat');
       }
       return;
     }
     if (next === 'logs') {
-      setNotice('Log Listening activo');
+      setNotice('Panel Log Listening · Esc vuelve al chat');
       return;
     }
     if (next === 'remote') {
       setScrollOffset(0);
       controller.requestRemoteSync();
-      setNotice('Remote Web listo · usa /help para ver comandos');
+      setNotice('Remote Web · escribe / para ver comandos');
       return;
     }
     if (next === 'mcp') {
       controller.requestRemoteSync();
-      setNotice('Modo MCP listo · otra IA puede conectarse por stdio o HTTP');
+      const idx = MCP_AUTO_APPROVE_OPTIONS.findIndex(
+        (o) => o.mode === controller.getSnapshot().mcpAutoApproveMode,
+      );
+      setMcpAutoIndex(idx >= 0 ? idx : 0);
+      setNotice('Configuración MCP · ←/→ + Enter para Auto Approve · Esc vuelve a /config');
       return;
     }
     if (next === 'agent') {
@@ -475,11 +533,15 @@ export function ClaudToMachineApp({
       setAcpModelPickerOpen(false);
       setAcpAgentPickerOpen(false);
       setAcpCustomCmdOpen(false);
+      setAcpAutoPickerOpen(false);
       setAcpActionIndex(0);
-      setNotice('Modo Agente ACP · usa ↑/↓ + Enter para elegir acción');
+      setNotice('Configuración ACP · usa ↑/↓ + Enter · Esc vuelve a /config');
       return;
     }
-    setNotice('Menú principal');
+    if (next === 'config') {
+      setCliAutoPickerOpen(false);
+    }
+    setNotice('Configuración · elige MCP, ACP, LOG o Auto Approve CLI (Esc vuelve al chat)');
   };
 
   useEffect(() => {
@@ -559,15 +621,15 @@ export function ClaudToMachineApp({
       const [cmdRaw] = trimmed.split(/\s+/);
       const cmd = (cmdRaw || '').toLowerCase();
 
-      if (cmd === '/menu' || cmd === '/back') {
-        openMode('menu');
+      if (cmd === '/config' || cmd === '/menu' || cmd === '/settings') {
+        openMode('config');
         return;
       }
-      if (cmd === '/logs' || cmd === '/log') {
+      if (cmd === '/log' || cmd === '/logs') {
         openMode('logs');
         return;
       }
-      if (cmd === '/install' || cmd === '/ext') {
+      if (cmd === '/extencion' || cmd === '/extension' || cmd === '/install' || cmd === '/ext') {
         openMode('install');
         return;
       }
@@ -585,14 +647,32 @@ export function ClaudToMachineApp({
         return;
       }
       if (cmd === '/auto') {
-        const nextAuto = controller.toggleAutoApprove();
-        setNotice(nextAuto ? 'Modo AUTO activado' : 'Modo CONFIRMAR activado');
+        const arg = (trimmed.split(/\s+/)[1] || '').toLowerCase();
+        if (arg === 'none' || arg === 'off' || arg === '0') {
+          controller.setCliAutoApproveMode('none');
+          setNotice('CLI Auto Approve desactivado (None)');
+        } else if (arg === 'always' || arg === 'on') {
+          controller.setCliAutoApproveMode('always');
+          setNotice('CLI Auto Approve: Always (solo esta sesión)');
+        } else if (arg === '10m' || arg === '10' || arg === '10min') {
+          controller.setCliAutoApproveMode('10m');
+          setNotice('CLI Auto Approve activado por 10 min');
+        } else if (arg === '30m' || arg === '30' || arg === '30min') {
+          controller.setCliAutoApproveMode('30m');
+          setNotice('CLI Auto Approve activado por 30 min');
+        } else if (arg === '1h' || arg === '60m' || arg === '60') {
+          controller.setCliAutoApproveMode('1h');
+          setNotice('CLI Auto Approve activado por 1h');
+        } else {
+          const nextAuto = controller.toggleAutoApprove();
+          setNotice(nextAuto ? 'CLI Auto Approve: Always (sesión)' : 'CLI Auto Approve: None (confirmar)');
+        }
         return;
       }
       if (cmd === '/prompt') {
         const res = controller.sendRemotePrompt();
         if (res.ok) setAwaitingReplyBaseCount(assistantMsgCount);
-        setNotice(res.ok ? 'Protocolo [CTM:RUN] enviado' : res.error || 'Error al enviar protocolo');
+        setNotice(res.ok ? 'Protocolo [CTM:RUN] + [CTM:DELEGATE] enviado' : res.error || 'Error al enviar protocolo');
         return;
       }
       if (cmd === '/sync') {
@@ -605,6 +685,7 @@ export function ClaudToMachineApp({
         controller.clearRemoteOutgoing();
         controller.clearHistory();
         setScrollOffset(0);
+        setHelpOpen(false);
         setNotice('Vista limpiada');
         return;
       }
@@ -634,10 +715,13 @@ export function ClaudToMachineApp({
         return;
       }
       if (cmd === '/help') {
-        setNotice('/prompt · /auto · /sync · /top · /bottom · /resume · /reset · /clear · /logs · /menu');
+        setHelpOpen((prev) => !prev);
+        setNotice('Ayuda de comandos · pulsa Esc para cerrar');
         return;
       }
     }
+
+    setHelpOpen(false);
 
     const isNewEmptyChat = Boolean(
       snapshot.remoteConnected &&
@@ -743,6 +827,26 @@ export function ClaudToMachineApp({
     return () => clearInterval(timer);
   }, [mode, remoteLoadingState, acpIsBusy]);
 
+  // Refresco del contador regresivo cuando CLI, MCP o ACP Auto Approve tiene temporizador (10m / 30m / 1h)
+  useEffect(() => {
+    if (
+      !snapshot.cliAutoApproveExpiresAt &&
+      !snapshot.mcpAutoApproveExpiresAt &&
+      !snapshot.acp.autoApproveExpiresAt
+    ) {
+      return;
+    }
+    setClockNow(Date.now());
+    const timer = setInterval(() => {
+      setClockNow(Date.now());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [
+    snapshot.cliAutoApproveExpiresAt,
+    snapshot.mcpAutoApproveExpiresAt,
+    snapshot.acp.autoApproveExpiresAt,
+  ]);
+
   const contentWidth = Math.max(40, termSize.columns - 4);
   // Reservamos 2 columnas a la derecha para la barra de scroll y margen de seguridad contra auto-wrap
   const transcriptTextWidth = Math.max(28, contentWidth - 4);
@@ -750,6 +854,32 @@ export function ClaudToMachineApp({
     () => buildRemoteTranscriptLines(snapshot, transcriptTextWidth, hiddenMessageCount),
     [snapshot, transcriptTextWidth, hiddenMessageCount],
   );
+
+  const isSlashMenuOpen =
+    mode === 'remote' &&
+    !hasAnyPendingApproval &&
+    !activeAcpPerm &&
+    inputValue.startsWith('/') &&
+    !inputValue.includes(' ');
+
+  const filteredSlashCommands = useMemo(() => {
+    if (!isSlashMenuOpen) return [];
+    const q = inputValue.toLowerCase();
+    if (q === '/') return SLASH_COMMANDS;
+    return SLASH_COMMANDS.filter(
+      (item) =>
+        item.command.startsWith(q) ||
+        (item.aliases && item.aliases.some((alias) => alias.startsWith(q))),
+    );
+  }, [isSlashMenuOpen, inputValue]);
+
+  useEffect(() => {
+    setSlashIndex(0);
+  }, [inputValue]);
+
+  const visibleSlashCount = Math.min(6, filteredSlashCommands.length);
+  const slashPopupRows = isSlashMenuOpen && visibleSlashCount > 0 ? visibleSlashCount + 2 : 0;
+  const helpCardRows = helpOpen && !isSlashMenuOpen ? 10 : 0;
 
   const composerInputWidth = Math.max(20, contentWidth - 4);
   const composerInputRows = Math.max(1, Math.ceil((inputValue.length + 1) / composerInputWidth));
@@ -759,6 +889,8 @@ export function ClaudToMachineApp({
     (activeAcpPerm || hasAnyPendingApproval ? 5 : 0) +
     (snapshot.remoteState?.chainPausedReason === 'limit' && !hasAnyPendingApproval && !activeAcpPerm ? 2 : 0) +
     (remoteLoadingState ? 2 : 0) +
+    slashPopupRows +
+    helpCardRows +
     (1 + composerInputRows + 1) + // marginTop + líneas de input + fila de metadata del composer
     1 + // pie de estado
     1; // margen de seguridad inferior de Ink
@@ -774,45 +906,74 @@ export function ClaudToMachineApp({
     }
 
     // -----------------------------------------------------------------------
-    // 1) MENÚ DE INICIO
+    // 1) MENÚ DE CONFIGURACIÓN (/config)
     // -----------------------------------------------------------------------
-    if (mode === 'menu') {
+    if (mode === 'config') {
+      if (cliAutoPickerOpen) {
+        if (key.escape) {
+          setCliAutoPickerOpen(false);
+          setNotice('Selector Auto Approve CLI cerrado');
+          return;
+        }
+        if (key.leftArrow || key.upArrow || input === 'k') {
+          setCliAutoIndex(
+            (prev) => (prev + MCP_AUTO_APPROVE_OPTIONS.length - 1) % MCP_AUTO_APPROVE_OPTIONS.length,
+          );
+          return;
+        }
+        if (key.rightArrow || key.downArrow || key.tab || input === 'j') {
+          setCliAutoIndex((prev) => (prev + 1) % MCP_AUTO_APPROVE_OPTIONS.length);
+          return;
+        }
+        if (key.return) {
+          const picked = MCP_AUTO_APPROVE_OPTIONS[cliAutoIndex];
+          setCliAutoPickerOpen(false);
+          if (picked) {
+            controller.setCliAutoApproveMode(picked.mode);
+            setNotice(
+              picked.mode === 'none'
+                ? 'CLI Auto Approve desactivado (None)'
+                : picked.mode === 'always'
+                  ? 'CLI Auto Approve: Always (solo esta sesión; vuelve a None al cerrar)'
+                  : `CLI Auto Approve activado por ${picked.label}`,
+            );
+          }
+          return;
+        }
+        return;
+      }
+
+      const executeConfigOption = (idx: number) => {
+        const opt = CONFIG_OPTIONS[idx];
+        if (!opt) return;
+        if (opt.action === 'toggle_auto') {
+          const curIdx = MCP_AUTO_APPROVE_OPTIONS.findIndex(
+            (o) => o.mode === snapshot.cliAutoApproveMode,
+          );
+          setCliAutoIndex(curIdx >= 0 ? curIdx : 0);
+          setCliAutoPickerOpen(true);
+          setNotice('Elige Auto Approve CLI (Claude) con ←/→ + Enter (Esc cierra)');
+          return;
+        }
+        openMode(opt.action);
+      };
+
       if (key.upArrow || input === 'k') {
-        setMenuIndex((prev) => (prev + MENU_OPTIONS.length - 1) % MENU_OPTIONS.length);
+        setConfigIndex((prev) => (prev + CONFIG_OPTIONS.length - 1) % CONFIG_OPTIONS.length);
         return;
       }
       if (key.downArrow || input === 'j') {
-        setMenuIndex((prev) => (prev + 1) % MENU_OPTIONS.length);
+        setConfigIndex((prev) => (prev + 1) % CONFIG_OPTIONS.length);
         return;
       }
       if (key.return) {
-        const selected = MENU_OPTIONS[menuIndex];
-        if (selected) openMode(selected.mode);
+        executeConfigOption(configIndex);
         return;
       }
-      if (input === '1') {
-        setMenuIndex(0);
-        openMode('install');
-        return;
-      }
-      if (input === '2') {
-        setMenuIndex(1);
-        openMode('logs');
-        return;
-      }
-      if (input === '3') {
-        setMenuIndex(2);
-        openMode('remote');
-        return;
-      }
-      if (input === '4') {
-        setMenuIndex(3);
-        openMode('mcp');
-        return;
-      }
-      if (input === '5') {
-        setMenuIndex(4);
-        openMode('agent');
+      if (input === '1' || input === '2' || input === '3' || input === '4' || input === '5') {
+        const idx = Number(input) - 1;
+        setConfigIndex(idx);
+        executeConfigOption(idx);
         return;
       }
       if (hasAnyPendingApproval) {
@@ -830,7 +991,11 @@ export function ClaudToMachineApp({
         setNotice(nextAuto ? 'Modo AUTO activado' : 'Modo CONFIRMAR activado');
         return;
       }
-      if (key.escape || input.toLowerCase() === 'q') {
+      if (key.escape || input.toLowerCase() === 'b') {
+        openMode('remote');
+        return;
+      }
+      if (input.toLowerCase() === 'q') {
         controller.stop();
         exit();
       }
@@ -838,11 +1003,11 @@ export function ClaudToMachineApp({
     }
 
     // -----------------------------------------------------------------------
-    // 2) PANEL INSTALAR EXTENSIÓN
+    // 2) PANEL INSTALAR EXTENSIÓN (/extencion)
     // -----------------------------------------------------------------------
     if (mode === 'install') {
-      if (key.escape || input.toLowerCase() === 'm' || input.toLowerCase() === 'b') {
-        openMode('menu');
+      if (key.escape || input.toLowerCase() === 'b') {
+        openMode('remote');
         return;
       }
       if (input.toLowerCase() === 'q') {
@@ -890,15 +1055,11 @@ export function ClaudToMachineApp({
         }
       }
 
-      if (key.escape || input.toLowerCase() === 'm') {
-        openMode('menu');
-        return;
-      }
-      if (key.tab || input === '3') {
+      if (key.escape || key.tab || input.toLowerCase() === 'b') {
         openMode('remote');
         return;
       }
-      if (input.toLowerCase() === 'e' || input === '1') {
+      if (input.toLowerCase() === 'e') {
         openMode('install');
         return;
       }
@@ -949,8 +1110,30 @@ export function ClaudToMachineApp({
         }
       }
 
+      if (key.leftArrow) {
+        setMcpAutoIndex((prev) => (prev + MCP_AUTO_APPROVE_OPTIONS.length - 1) % MCP_AUTO_APPROVE_OPTIONS.length);
+        return;
+      }
+      if (key.rightArrow) {
+        setMcpAutoIndex((prev) => (prev + 1) % MCP_AUTO_APPROVE_OPTIONS.length);
+        return;
+      }
+      if (key.return) {
+        const picked = MCP_AUTO_APPROVE_OPTIONS[mcpAutoIndex];
+        if (picked) {
+          controller.setMcpAutoApproveMode(picked.mode);
+          setNotice(
+            picked.mode === 'none'
+              ? 'MCP Auto Approve desactivado (none)'
+              : picked.mode === 'always'
+                ? 'MCP Auto Approve: Always (solo esta sesión; vuelve a none al reiniciar)'
+                : `MCP Auto Approve activado por ${picked.label}`,
+          );
+        }
+        return;
+      }
       if (key.escape || input.toLowerCase() === 'b') {
-        openMode('menu');
+        openMode('config');
         return;
       }
       if (input.toLowerCase() === 'q') {
@@ -1074,12 +1257,12 @@ export function ClaudToMachineApp({
           return;
         }
         if (action === 'perms') {
-          const nextAuto = controller.acp.toggleAutoApprovePermissions();
-          setNotice(
-            nextAuto
-              ? 'Permisos ACP en modo AUTO (sin pausar)'
-              : 'Permisos ACP en modo CONFIRMAR (preguntar en TUI)',
+          const curIdx = MCP_AUTO_APPROVE_OPTIONS.findIndex(
+            (o) => o.mode === snapshot.acp.autoApproveMode,
           );
+          setAcpAutoIndex(curIdx >= 0 ? curIdx : 0);
+          setAcpAutoPickerOpen(true);
+          setNotice('Elige Auto Approve para ACP con ←/→ + Enter (Esc cierra)');
           return;
         }
         if (action === 'task') {
@@ -1229,6 +1412,41 @@ export function ClaudToMachineApp({
         return;
       }
 
+      // 2d) Selector interactivo de Auto Approve para ACP (None / Always / 10 min / 30 min / 1h)
+      if (acpAutoPickerOpen) {
+        if (key.escape) {
+          setAcpAutoPickerOpen(false);
+          setNotice('Selector Auto Approve ACP cerrado');
+          return;
+        }
+        if (key.leftArrow || key.upArrow || input === 'k') {
+          setAcpAutoIndex(
+            (prev) => (prev + MCP_AUTO_APPROVE_OPTIONS.length - 1) % MCP_AUTO_APPROVE_OPTIONS.length,
+          );
+          return;
+        }
+        if (key.rightArrow || key.downArrow || key.tab || input === 'j') {
+          setAcpAutoIndex((prev) => (prev + 1) % MCP_AUTO_APPROVE_OPTIONS.length);
+          return;
+        }
+        if (key.return) {
+          const picked = MCP_AUTO_APPROVE_OPTIONS[acpAutoIndex];
+          setAcpAutoPickerOpen(false);
+          if (picked) {
+            controller.acp.setAutoApproveMode(picked.mode);
+            setNotice(
+              picked.mode === 'none'
+                ? 'ACP Auto Approve desactivado (none)'
+                : picked.mode === 'always'
+                  ? 'ACP Auto Approve: Always (solo esta sesión; vuelve a none al cerrar)'
+                  : `ACP Auto Approve activado por ${picked.label}`,
+            );
+          }
+          return;
+        }
+        return;
+      }
+
       // 3) Input manual de tarea
       if (acpInputOpen) {
         if (key.escape) {
@@ -1279,8 +1497,30 @@ export function ClaudToMachineApp({
         runAcpAction(chosen);
         return;
       }
+      if (key.leftArrow) {
+        setMcpAutoIndex((prev) => (prev + MCP_AUTO_APPROVE_OPTIONS.length - 1) % MCP_AUTO_APPROVE_OPTIONS.length);
+        return;
+      }
+      if (key.rightArrow) {
+        setMcpAutoIndex((prev) => (prev + 1) % MCP_AUTO_APPROVE_OPTIONS.length);
+        return;
+      }
+      if (key.return) {
+        const picked = MCP_AUTO_APPROVE_OPTIONS[mcpAutoIndex];
+        if (picked) {
+          controller.setMcpAutoApproveMode(picked.mode);
+          setNotice(
+            picked.mode === 'none'
+              ? 'MCP Auto Approve desactivado (none)'
+              : picked.mode === 'always'
+                ? 'MCP Auto Approve: Always (solo esta sesión; vuelve a none al reiniciar)'
+                : `MCP Auto Approve activado por ${picked.label}`,
+          );
+        }
+        return;
+      }
       if (key.escape || input.toLowerCase() === 'b') {
-        openMode('menu');
+        openMode('config');
         return;
       }
       if (input.toLowerCase() === 'q') {
@@ -1390,7 +1630,7 @@ export function ClaudToMachineApp({
           return;
         }
         if (key.escape) {
-          openMode('menu');
+          rejectActivePending();
         }
         return;
       }
@@ -1442,18 +1682,49 @@ export function ClaudToMachineApp({
       }
 
       if (key.escape) {
-        if (inputValue.length > 0) {
+        if (helpOpen) {
+          setHelpOpen(false);
+          setNotice('Ayuda cerrada');
+        } else if (inputValue.length > 0) {
           setInputValue('');
           setCursorPos(0);
           setHistoryCursor(-1);
-          setNotice('Entrada limpiada · Esc otra vez para menú');
+          setNotice('Entrada limpiada · Esc otra vez para salir');
         } else if (clampedScrollOffset > 0) {
           setScrollOffset(0);
-          setNotice('Volviste al final del chat · Esc otra vez para menú');
+          setNotice('Final del chat · Esc otra vez para salir');
         } else {
-          openMode('menu');
+          controller.stop();
+          exit();
         }
         return;
+      }
+
+      // Navegación del menú de comandos sugeridos cuando se escribe "/"
+      if (isSlashMenuOpen && filteredSlashCommands.length > 0) {
+        if (key.upArrow) {
+          setSlashIndex(
+            (prev) => (prev + filteredSlashCommands.length - 1) % filteredSlashCommands.length,
+          );
+          return;
+        }
+        if (key.downArrow) {
+          setSlashIndex((prev) => (prev + 1) % filteredSlashCommands.length);
+          return;
+        }
+        if (key.tab) {
+          const picked = filteredSlashCommands[slashIndex] ?? filteredSlashCommands[0];
+          if (picked) {
+            setInputValue(picked.command);
+            setCursorPos(picked.command.length);
+          }
+          return;
+        }
+        if (key.return) {
+          const picked = filteredSlashCommands[slashIndex] ?? filteredSlashCommands[0];
+          handleRemoteSubmit(picked ? picked.command : inputValue);
+          return;
+        }
       }
 
       if (key.tab) {
@@ -1539,45 +1810,34 @@ export function ClaudToMachineApp({
   const shortCwd = shortenPath(snapshot.cwd, Math.max(24, Math.floor(termSize.columns * 0.45)));
 
   // =========================================================================
-  // RENDER: 1) MENÚ DE INICIO (OpenCode Home aesthetic)
+  // RENDER: 1) MENÚ DE CONFIGURACIÓN (/config — Compacto estilo OpenCode)
   // =========================================================================
-  if (mode === 'menu') {
-    const showWideLogo = termSize.columns >= 68;
-    return (
-      <Box flexDirection="column" paddingX={2} paddingY={1}>
-        {/* Cabecera minimalista estilo OpenCode */}
-        <Box flexDirection="column" marginBottom={1}>
-          {showWideLogo ? (
-            LOGO_WIDE.map((line, i) => (
-              <Text key={i} color={i === 0 ? THEME.accent : THEME.text} bold>
-                {line}
-              </Text>
-            ))
-          ) : (
-            <Text color={THEME.accent} bold>
-              ◆ {APP_NAME.toUpperCase()}
-            </Text>
-          )}
-          <Box marginTop={1} gap={2}>
-            <Text color={THEME.muted}>v{APP_VERSION}</Text>
-            <Text color={THEME.ok}>● :{snapshot.port}</Text>
-            <Text color={snapshot.autoApprove ? THEME.ok : THEME.warn} bold>
-              {snapshot.autoApprove ? 'AUTO' : 'CONFIRMAR'}
-            </Text>
-            <Text color={snapshot.remoteConnected ? THEME.ok : THEME.muted}>
-              {snapshot.remoteConnected ? '● Chrome WS' : '○ Chrome'}
-            </Text>
-            <Text color={claudeReady ? THEME.ai : claudeTabOpen ? THEME.warn : THEME.muted}>
-              {claudeReady
-                ? `● Claude (${truncateLine(snapshot.remoteState?.convTitle || 'chat', 22)})`
-                : claudeTabOpen
-                  ? '◐ Claude sin input'
-                  : '○ Sin Claude'}
-            </Text>
-          </Box>
-        </Box>
+  if (mode === 'config') {
+    const acpConnectedNow =
+      snapshot.acp.status !== 'disconnected' && snapshot.acp.status !== 'error';
+    const mcpAutoBadge =
+      snapshot.mcpAutoApproveMode === 'none'
+        ? ''
+        : snapshot.mcpAutoApproveMode === 'always'
+          ? ' · auto:Always'
+          : ` · auto:${formatRemainingTime(snapshot.mcpAutoApproveExpiresAt, clockNow)}`;
+    const acpAutoBadge =
+      snapshot.acp.autoApproveMode === 'none'
+        ? ''
+        : snapshot.acp.autoApproveMode === 'always'
+          ? ' · auto:Always'
+          : ` · auto:${formatRemainingTime(snapshot.acp.autoApproveExpiresAt, clockNow)}`;
 
-        {/* Separador fino */}
+    const cliAutoLabel =
+      snapshot.cliAutoApproveMode === 'none'
+        ? 'None (confirmar)'
+        : snapshot.cliAutoApproveMode === 'always'
+          ? 'Always (sesión)'
+          : `${snapshot.cliAutoApproveMode} (${formatRemainingTime(snapshot.cliAutoApproveExpiresAt, clockNow)})`;
+
+    return (
+      <Box flexDirection="column" paddingX={2} paddingY={0}>
+        {/* Cabecera compacta de 1 línea */}
         <Box
           borderStyle="single"
           borderTop={false}
@@ -1585,39 +1845,128 @@ export function ClaudToMachineApp({
           borderRight={false}
           borderBottom
           borderColor={THEME.border}
-          marginBottom={1}
-        />
+          justifyContent="space-between"
+        >
+          <Text bold color={THEME.text} wrap="truncate-end">
+            <Text color={THEME.accent}>◆</Text> Configuración{' '}
+            <Text color={THEME.muted} bold={false}>
+              · {APP_NAME} v{APP_VERSION}
+            </Text>
+          </Text>
+          <Box gap={2} flexShrink={0}>
+            <Text color={THEME.ok}>● :{snapshot.port}</Text>
+            <Text color={snapshot.mcpEnabled ? THEME.ok : THEME.muted}>
+              {snapshot.mcpEnabled ? '● MCP' : '○ MCP'}
+            </Text>
+            <Text color={acpConnectedNow ? THEME.tag : THEME.muted}>
+              {acpConnectedNow ? `● ACP:${truncateLine(snapshot.acp.agentName || snapshot.acp.preset, 10)}` : '○ ACP'}
+            </Text>
+            <Text color={snapshot.autoApprove ? THEME.ok : THEME.warn} bold>
+              {snapshot.cliAutoApproveMode === 'none'
+                ? 'CONFIRMAR'
+                : snapshot.cliAutoApproveMode === 'always'
+                  ? 'AUTO'
+                  : `AUTO:${formatRemainingTime(snapshot.cliAutoApproveExpiresAt, clockNow)}`}
+            </Text>
+          </Box>
+        </Box>
 
-        {/* Selector de modos con barra lateral izquierda estilo OpenCode */}
-        <Box flexDirection="column" gap={1}>
-          {MENU_OPTIONS.map((opt, idx) => {
-            const selected = idx === menuIndex;
-            return (
-              <Box
-                key={opt.key}
-                borderStyle={selected ? 'bold' : 'single'}
-                borderLeft
-                borderTop={false}
-                borderRight={false}
-                borderBottom={false}
-                borderColor={selected ? THEME.accent : THEME.border}
-                paddingLeft={2}
-                flexDirection="column"
-              >
-                <Box justifyContent="space-between">
-                  <Text color={selected ? THEME.text : THEME.muted} bold={selected}>
-                    <Text color={selected ? THEME.accent : THEME.muted} bold>
+        {/* Selector inline de Auto Approve CLI (Claude) o lista compacta */}
+        {cliAutoPickerOpen ? (
+          <Box
+            marginTop={1}
+            borderStyle="bold"
+            borderLeft
+            borderTop={false}
+            borderRight={false}
+            borderBottom={false}
+            borderColor={THEME.ok}
+            paddingLeft={2}
+            flexDirection="column"
+          >
+            <Box justifyContent="space-between">
+              <Text color={THEME.ok} bold>
+                Auto Approve CLI (Claude) · solo sesión actual
+              </Text>
+              <Text color={THEME.muted}>←/→ elegir · enter aplicar · esc cerrar</Text>
+            </Box>
+            <Box gap={1}>
+              {MCP_AUTO_APPROVE_OPTIONS.map((opt, idx) => {
+                const focused = idx === cliAutoIndex;
+                const active = snapshot.cliAutoApproveMode === opt.mode;
+                const bg = opt.mode === 'none' ? THEME.border : THEME.ok;
+                return focused ? (
+                  <Text key={opt.mode}>
+                    <Text color={THEME.accent} bold>❯</Text>
+                    <Text backgroundColor={bg} color={opt.mode === 'none' ? THEME.text : '#1a1b26'} bold>
+                      {` ${active ? '✓ ' : ''}${opt.label} `}
+                    </Text>
+                  </Text>
+                ) : (
+                  <Text key={opt.mode} color={active ? THEME.ok : THEME.muted} bold={active}>
+                    {` ${active ? '✓ ' : ''}${opt.label} `}
+                  </Text>
+                );
+              })}
+            </Box>
+            <Text color={THEME.muted}>
+              Aplica a comandos de Claude (CLI y extensión). Always vuelve a None al cerrar; los tiempos expiran solos.
+            </Text>
+          </Box>
+        ) : (
+          <Box
+            marginTop={1}
+            borderStyle="bold"
+            borderLeft
+            borderTop={false}
+            borderRight={false}
+            borderBottom={false}
+            borderColor={THEME.accent}
+            paddingLeft={2}
+            flexDirection="column"
+          >
+            {CONFIG_OPTIONS.map((opt, idx) => {
+              const selected = idx === configIndex;
+              const dynamicTag =
+                opt.action === 'mcp'
+                  ? `${snapshot.mcpEnabled ? '● activo' : '○ pausado'}${mcpAutoBadge}`
+                  : opt.action === 'agent'
+                    ? `${
+                        acpConnectedNow
+                          ? `● ${snapshot.acp.agentName || snapshot.acp.preset}`
+                          : `○ ${snapshot.acp.availablePresets.join('/') || 'off'}`
+                      }${acpAutoBadge}`
+                    : opt.action === 'toggle_auto'
+                      ? cliAutoLabel
+                      : opt.tag;
+
+              return (
+                <Box key={opt.key} justifyContent="space-between">
+                  <Text wrap="truncate-end">
+                    <Text color={selected ? THEME.accent : THEME.muted} bold={selected}>
+                      {selected ? '❯ ' : '  '}
                       {opt.key}
                     </Text>
-                    {'  '}
-                    {opt.title}
+                    <Text color={selected ? THEME.text : THEME.muted} bold={selected}>
+                      {'  '}
+                      {opt.title}
+                    </Text>
                   </Text>
-                  <Text color={selected ? THEME.accent : THEME.muted}>{opt.tag}</Text>
+                  <Text color={selected ? THEME.accent : THEME.muted} wrap="truncate-end">
+                    {' '}
+                    {dynamicTag}
+                  </Text>
                 </Box>
-                <Text color={THEME.muted}>{opt.subtitle}</Text>
-              </Box>
-            );
-          })}
+              );
+            })}
+          </Box>
+        )}
+
+        {/* Descripción breve de la opción enfocada */}
+        <Box marginTop={1} paddingLeft={1}>
+          <Text color={THEME.muted} wrap="truncate-end">
+            {CONFIG_OPTIONS[configIndex]?.subtitle || ''}
+          </Text>
         </Box>
 
         {hasAnyPendingApproval ? (
@@ -1632,11 +1981,8 @@ export function ClaudToMachineApp({
             paddingLeft={2}
             flexDirection="column"
           >
-            <Text color={THEME.warn} bold>
-              ⚠ Comando esperando aprobación ({activeCliPending ? 'CLI' : 'Extensión'})
-            </Text>
-            <Text color={THEME.text} bold>
-              $ {truncateLine(activeCliPending?.command || activeExtConfirm?.command || '', contentWidth - 6)}
+            <Text color={THEME.warn} bold wrap="truncate-end">
+              ⚠ Pendiente: $ {truncateLine(activeCliPending?.command || activeExtConfirm?.command || '', contentWidth - 20)}
             </Text>
             <Text color={THEME.muted}>
               <Text color={THEME.ok} bold>y</Text> aprobar   <Text color={THEME.err} bold>n</Text> rechazar
@@ -1644,10 +1990,8 @@ export function ClaudToMachineApp({
           </Box>
         ) : null}
 
-        {/* Pie estilo OpenCode */}
         <Box
-          marginTop={2}
-          paddingTop={1}
+          marginTop={1}
           borderStyle="single"
           borderTop
           borderLeft={false}
@@ -1656,11 +2000,9 @@ export function ClaudToMachineApp({
           borderColor={THEME.border}
           justifyContent="space-between"
         >
-          <Text color={THEME.muted}>
-            {shortCwd}  ·  {snapshot.shell}
-          </Text>
-          <Text color={THEME.muted}>
-            <Text color={THEME.text}>↑↓</Text> mover  <Text color={THEME.text}>enter</Text> abrir  <Text color={THEME.text}>1-5</Text> ir  <Text color={THEME.text}>a</Text> modo  <Text color={THEME.text}>esc/q</Text> salir
+          <Text color={THEME.muted} wrap="truncate-end">{shortCwd}</Text>
+          <Text color={THEME.muted} wrap="truncate-end">
+            <Text color={THEME.text}>↑↓</Text> mover  <Text color={THEME.text}>enter</Text> abrir  <Text color={THEME.text}>1-5</Text> ir  <Text color={THEME.text}>esc</Text> chat  <Text color={THEME.text}>q</Text> salir
           </Text>
         </Box>
       </Box>
@@ -1773,7 +2115,7 @@ export function ClaudToMachineApp({
         >
           <Text color={THEME.ai}>{truncateLine(notice, 42)}</Text>
           <Text color={THEME.muted}>
-            <Text color={THEME.text}>c</Text> copiar ruta  <Text color={THEME.text}>u</Text> url  <Text color={THEME.text}>o</Text> abrir  <Text color={THEME.text}>r</Text> re-extraer  <Text color={THEME.text}>esc</Text> menú
+            <Text color={THEME.text}>c</Text> copiar ruta  <Text color={THEME.text}>u</Text> url  <Text color={THEME.text}>o</Text> abrir  <Text color={THEME.text}>r</Text> re-extraer  <Text color={THEME.text}>esc</Text> chat
           </Text>
         </Box>
       </Box>
@@ -1948,7 +2290,7 @@ export function ClaudToMachineApp({
         >
           <Text color={THEME.ai}>{truncateLine(notice, 36)}</Text>
           <Text color={THEME.muted}>
-            <Text color={THEME.text}>a</Text> modo  <Text color={THEME.text}>c</Text> token  <Text color={THEME.text}>l</Text> limpiar  <Text color={THEME.text}>tab</Text> remote  <Text color={THEME.text}>esc</Text> menú
+            <Text color={THEME.text}>a</Text> modo  <Text color={THEME.text}>c</Text> token  <Text color={THEME.text}>l</Text> limpiar  <Text color={THEME.text}>esc/tab</Text> volver al chat
           </Text>
         </Box>
       </Box>
@@ -2004,7 +2346,7 @@ export function ClaudToMachineApp({
         >
           <Text wrap="truncate-end">
             <Text color={THEME.muted}>stdio </Text>
-            <Text color={THEME.text} bold>claudtomachine mcp</Text>
+            <Text color={THEME.text} bold>claudia mcp</Text>
             <Text color={THEME.muted}>   (auto-detecta sesión local)</Text>
           </Text>
           <Text wrap="truncate-end">
@@ -2023,6 +2365,52 @@ export function ClaudToMachineApp({
             <Text color={THEME.muted}>   tareas </Text>
             <Text color={THEME.text} bold>{snapshot.mcpTasks.length}</Text>
           </Text>
+        </Box>
+
+        {/* Auto Approve MCP (solo sesión actual o temporizado: None / Always / 10 min / 30 min / 1h) */}
+        <Box
+          marginTop={1}
+          borderStyle="bold"
+          borderLeft
+          borderTop={false}
+          borderRight={false}
+          borderBottom={false}
+          borderColor={snapshot.mcpAutoApproveMode === 'none' ? THEME.border : THEME.ok}
+          paddingLeft={2}
+          flexDirection="column"
+        >
+          <Box justifyContent="space-between">
+            <Text color={THEME.text} bold>
+              Auto Approve (MCP){' '}
+              <Text color={snapshot.mcpAutoApproveMode === 'none' ? THEME.muted : THEME.ok} bold={false}>
+                {snapshot.mcpAutoApproveMode === 'none'
+                  ? '· desactivado'
+                  : snapshot.mcpAutoApproveMode === 'always'
+                    ? '· Always (vuelve a none al cerrar)'
+                    : `· activo (${formatRemainingTime(snapshot.mcpAutoApproveExpiresAt, clockNow)} restantes)`}
+              </Text>
+            </Text>
+            <Text color={THEME.muted}>←/→ elegir · enter aplicar</Text>
+          </Box>
+          <Box gap={1}>
+            {MCP_AUTO_APPROVE_OPTIONS.map((opt, idx) => {
+              const focused = idx === mcpAutoIndex;
+              const active = snapshot.mcpAutoApproveMode === opt.mode;
+              const bg = opt.mode === 'none' ? THEME.border : THEME.ok;
+              return focused ? (
+                <Text key={opt.mode}>
+                  <Text color={THEME.accent} bold>❯</Text>
+                  <Text backgroundColor={bg} color={opt.mode === 'none' ? THEME.text : '#1a1b26'} bold>
+                    {` ${active ? '✓ ' : ''}${opt.label} `}
+                  </Text>
+                </Text>
+              ) : (
+                <Text key={opt.mode} color={active ? THEME.ok : THEME.muted} bold={active}>
+                  {` ${active ? '✓ ' : ''}${opt.label} `}
+                </Text>
+              );
+            })}
+          </Box>
         </Box>
 
         {/* Selector de aprobación si un agente MCP envió un comando en modo CONFIRMAR */}
@@ -2118,7 +2506,7 @@ export function ClaudToMachineApp({
             >
               <Text color={THEME.text} bold>Stdio (Antigravity / Claude Desktop / Cursor / OpenCode):</Text>
               <Text color={THEME.muted}>
-                {'  { "mcpServers": { "claudtomachine": { "command": "claudtomachine", "args": ["mcp"] } } }'}
+                {'  { "mcpServers": { "claudtomachine": { "command": "claudia", "args": ["mcp"] } } }'}
               </Text>
               <Text color={THEME.text} bold>HTTP Streamable:</Text>
               <Text color={THEME.muted} wrap="truncate-end">
@@ -2183,7 +2571,7 @@ export function ClaudToMachineApp({
         >
           <Text color={THEME.ai} wrap="truncate-end">{truncateLine(notice, 34)}</Text>
           <Text color={THEME.muted} wrap="truncate-end">
-            <Text color={THEME.text}>m</Text> on/off  <Text color={THEME.text}>k</Text> auth  <Text color={THEME.text}>c</Text> stdio  <Text color={THEME.text}>h</Text> http  <Text color={THEME.text}>v</Text> vista  <Text color={THEME.text}>a</Text> modo  <Text color={THEME.text}>esc</Text> menú
+            <Text color={THEME.text}>m</Text> on/off  <Text color={THEME.text}>k</Text> auth  <Text color={THEME.text}>c</Text> stdio  <Text color={THEME.text}>h</Text> http  <Text color={THEME.text}>v</Text> vista  <Text color={THEME.text}>a</Text> modo  <Text color={THEME.text}>esc</Text> config
           </Text>
         </Box>
       </Box>
@@ -2230,8 +2618,12 @@ export function ClaudToMachineApp({
             <Text color={stBadge.color} bold>
               {stBadge.label}
             </Text>
-            <Text color={acp.autoApprovePermissions ? THEME.ok : THEME.warn} bold>
-              {acp.autoApprovePermissions ? 'PERM:AUTO' : 'PERM:CONFIRMAR'}
+            <Text color={acp.autoApproveMode === 'none' ? THEME.warn : THEME.ok} bold>
+              {acp.autoApproveMode === 'none'
+                ? 'AUTO:NONE'
+                : acp.autoApproveMode === 'always'
+                  ? 'AUTO:ALWAYS'
+                  : `AUTO:${formatRemainingTime(acp.autoApproveExpiresAt, clockNow)}`}
             </Text>
           </Box>
         </Box>
@@ -2393,6 +2785,47 @@ export function ClaudToMachineApp({
               });
             })()}
           </Box>
+        ) : acpAutoPickerOpen ? (
+          <Box
+            marginTop={1}
+            borderStyle="bold"
+            borderLeft
+            borderTop={false}
+            borderRight={false}
+            borderBottom={false}
+            borderColor={THEME.ok}
+            paddingLeft={2}
+            flexDirection="column"
+          >
+            <Box justifyContent="space-between">
+              <Text color={THEME.ok} bold>
+                Auto Approve (ACP) · solo sesión actual
+              </Text>
+              <Text color={THEME.muted}>←/→ elegir · enter aplicar · esc cerrar</Text>
+            </Box>
+            <Box gap={1}>
+              {MCP_AUTO_APPROVE_OPTIONS.map((opt, idx) => {
+                const focused = idx === acpAutoIndex;
+                const active = acp.autoApproveMode === opt.mode;
+                const bg = opt.mode === 'none' ? THEME.border : THEME.ok;
+                return focused ? (
+                  <Text key={opt.mode}>
+                    <Text color={THEME.accent} bold>❯</Text>
+                    <Text backgroundColor={bg} color={opt.mode === 'none' ? THEME.text : '#1a1b26'} bold>
+                      {` ${active ? '✓ ' : ''}${opt.label} `}
+                    </Text>
+                  </Text>
+                ) : (
+                  <Text key={opt.mode} color={active ? THEME.ok : THEME.muted} bold={active}>
+                    {` ${active ? '✓ ' : ''}${opt.label} `}
+                  </Text>
+                );
+              })}
+            </Box>
+            <Text color={THEME.muted}>
+              Always se restablece a None al cerrar la CLI; 10 min / 30 min / 1h expiran automáticamente.
+            </Text>
+          </Box>
         ) : !acpInputOpen && !activeAcpPerm ? (
           <Box marginTop={1} flexDirection="column">
             <Text color={THEME.muted} bold>
@@ -2446,9 +2879,17 @@ export function ClaudToMachineApp({
                 },
                 {
                   id: 'perms',
-                  label: `⚡ Permisos ACP: ${acp.autoApprovePermissions ? 'AUTO' : 'CONFIRMAR'}`,
-                  detail: acp.autoApprovePermissions ? 'aprueba sin pausar' : 'pide confirmación aquí',
-                  color: acp.autoApprovePermissions ? THEME.ok : THEME.warn,
+                  label: `⚡ Auto Approve ACP: ${
+                    acp.autoApproveMode === 'none'
+                      ? 'None'
+                      : acp.autoApproveMode === 'always'
+                        ? 'Always (sesión)'
+                        : `${acp.autoApproveMode} (${formatRemainingTime(acp.autoApproveExpiresAt, clockNow)})`
+                  }`,
+                  detail: acp.autoApproveMode === 'none'
+                    ? 'pide confirmación (enter para elegir)'
+                    : 'auto-acepta permisos de la IA delegada',
+                  color: acp.autoApproveMode === 'none' ? THEME.warn : THEME.ok,
                 },
                 {
                   id: 'task',
@@ -2654,7 +3095,7 @@ export function ClaudToMachineApp({
         >
           <Text color={THEME.ai} wrap="truncate-end">{truncateLine(notice, 42)}</Text>
           <Text color={THEME.muted} wrap="truncate-end">
-            <Text color={THEME.text}>↑↓</Text> navegar  <Text color={THEME.text}>enter</Text> ejecutar  <Text color={THEME.text}>esc</Text> menú
+            <Text color={THEME.text}>↑↓</Text> navegar  <Text color={THEME.text}>enter</Text> ejecutar  <Text color={THEME.text}>esc</Text> config
           </Text>
         </Box>
       </Box>
@@ -2725,8 +3166,28 @@ export function ClaudToMachineApp({
           <Text color={claudeReady ? THEME.ok : claudeTabOpen ? THEME.warn : THEME.err}>
             {claudeReady ? '● Claude' : claudeTabOpen ? '◐ Sin input' : '○ Sin Claude'}
           </Text>
+          <Text color={snapshot.mcpEnabled ? THEME.ok : THEME.muted}>
+            {snapshot.mcpEnabled ? '● MCP' : '○ MCP'}
+          </Text>
+          <Text
+            color={
+              snapshot.acp.status === 'running'
+                ? THEME.tag
+                : snapshot.acp.status === 'idle'
+                  ? THEME.ok
+                  : THEME.muted
+            }
+          >
+            {snapshot.acp.status !== 'disconnected' && snapshot.acp.status !== 'error'
+              ? `● ACP:${truncateLine(snapshot.acp.agentName || snapshot.acp.preset, 10)}`
+              : '○ ACP'}
+          </Text>
           <Text color={snapshot.autoApprove ? THEME.ok : THEME.warn} bold>
-            {snapshot.autoApprove ? 'AUTO' : 'CONFIRMAR'}
+            {snapshot.cliAutoApproveMode === 'none'
+              ? 'CONFIRMAR'
+              : snapshot.cliAutoApproveMode === 'always'
+                ? 'AUTO'
+                : `AUTO:${formatRemainingTime(snapshot.cliAutoApproveExpiresAt, clockNow)}`}
           </Text>
           <Text color={THEME.muted}>:{snapshot.port}</Text>
         </Box>
@@ -2759,8 +3220,8 @@ export function ClaudToMachineApp({
                 </Text>
                 <Text color={THEME.muted}>
                   {claudeReady
-                    ? 'Escribe abajo para conversar o usa /prompt para activar el protocolo [CTM:RUN].'
-                    : 'Abre https://claude.ai en Chrome (la barra lateral puede estar cerrada).'}
+                    ? 'Escribe abajo para chatear (en chat nuevo se envía el protocolo CTM+ACP solo). Escribe / para comandos.'
+                    : 'Abre https://claude.ai en Chrome (MCP y el servidor local ya están activos; escribe / para /config o /extencion).'}
                 </Text>
               </Box>
             </Box>
@@ -2921,6 +3382,98 @@ export function ClaudToMachineApp({
         </Box>
       ) : null}
 
+      {/* Menú sugerido de comandos (aparece SOLO al escribir "/") */}
+      {isSlashMenuOpen && filteredSlashCommands.length > 0 ? (
+        <Box
+          marginTop={1}
+          borderStyle="bold"
+          borderLeft
+          borderTop={false}
+          borderRight={false}
+          borderBottom={false}
+          borderColor={THEME.accent}
+          paddingLeft={2}
+          flexDirection="column"
+        >
+          <Box justifyContent="space-between">
+            <Text color={THEME.accent} bold>
+              Comandos sugeridos
+            </Text>
+            <Text color={THEME.muted}>↑/↓ elegir · tab completar · enter ejecutar · esc cerrar</Text>
+          </Box>
+          {(() => {
+            const total = filteredSlashCommands.length;
+            const start = Math.max(
+              0,
+              Math.min(slashIndex - Math.floor(visibleSlashCount / 2), total - visibleSlashCount),
+            );
+            const slice = filteredSlashCommands.slice(start, start + visibleSlashCount);
+            return slice.map((item, localIdx) => {
+              const absIdx = start + localIdx;
+              const focused = absIdx === slashIndex;
+              return (
+                <Text key={item.command} wrap="truncate-end">
+                  <Text color={focused ? THEME.accent : THEME.muted} bold={focused}>
+                    {focused ? '❯ ' : '  '}
+                  </Text>
+                  <Text color={focused ? THEME.text : THEME.ai} bold={focused}>
+                    {item.command.padEnd(13, ' ')}
+                  </Text>
+                  <Text color={THEME.muted}>
+                    {truncateLine(item.description, Math.max(20, contentWidth - 20))}
+                  </Text>
+                </Text>
+              );
+            });
+          })()}
+        </Box>
+      ) : helpOpen ? (
+        <Box
+          marginTop={1}
+          borderStyle="bold"
+          borderLeft
+          borderTop={false}
+          borderRight={false}
+          borderBottom={false}
+          borderColor={THEME.ai}
+          paddingLeft={2}
+          flexDirection="column"
+        >
+          <Box justifyContent="space-between">
+            <Text color={THEME.ai} bold>
+              Ayuda · Comandos y atajos de ClaudToMachine
+            </Text>
+            <Text color={THEME.muted}>esc cerrar</Text>
+          </Box>
+          <Text wrap="truncate-end">
+            <Text color={THEME.accent} bold>/config      </Text>
+            <Text color={THEME.muted}>Abrir configuración (MCP, ACP, LOG, extensión)</Text>
+          </Text>
+          <Text wrap="truncate-end">
+            <Text color={THEME.accent} bold>/log         </Text>
+            <Text color={THEME.muted}>Cambiar al panel Log Listening (monitor e historial)</Text>
+          </Text>
+          <Text wrap="truncate-end">
+            <Text color={THEME.accent} bold>/extencion   </Text>
+            <Text color={THEME.muted}>Extraer extensión de Chrome y abrir guía paso a paso</Text>
+          </Text>
+          <Text wrap="truncate-end">
+            <Text color={THEME.accent} bold>/prompt      </Text>
+            <Text color={THEME.muted}>Enviar protocolo [CTM:RUN] + [CTM:DELEGATE] a Claude</Text>
+          </Text>
+          <Text wrap="truncate-end">
+            <Text color={THEME.accent} bold>/auto        </Text>
+            <Text color={THEME.muted}>Alternar modo AUTO / CONFIRMAR  ·  /clear limpiar  ·  /quit salir</Text>
+          </Text>
+          <Text color={THEME.muted} wrap="truncate-end">
+            Atajos: ↑/↓ o PgUp/PgDn scroll · Ctrl+P historial · Tab log · Esc limpiar/salir
+          </Text>
+          <Text color={THEME.muted} wrap="truncate-end">
+            Nota: el servidor local, MCP y el agente ACP siguen activos mientras chateas aquí.
+          </Text>
+        </Box>
+      ) : null}
+
       {/* Composer principal estilo OpenCode (barra izquierda gruesa + fila de metadata) */}
       <Box
         marginTop={1}
@@ -2938,7 +3491,7 @@ export function ClaudToMachineApp({
             <Text wrap="truncate-end">
               <Text inverse> </Text>
               <Text color={THEME.muted}>
-                Pregúntale a Claude...  (/prompt  /auto  /logs  /menu  /help)
+                Escribe un mensaje para Claude...  (escribe / para comandos)
               </Text>
             </Text>
           ) : (
@@ -2966,7 +3519,7 @@ export function ClaudToMachineApp({
           </Text>
           <Text color={THEME.muted} wrap="truncate-end">
             {' '}
-            <Text color={THEME.text}>↑↓/pgup</Text> scroll  <Text color={THEME.text}>ctrl+p</Text> hist  <Text color={THEME.text}>tab</Text> logs  <Text color={THEME.text}>esc</Text> menú
+            <Text color={THEME.text}>/</Text> comandos  <Text color={THEME.text}>↑↓</Text> scroll  <Text color={THEME.text}>tab</Text> log  <Text color={THEME.text}>esc</Text> salir
           </Text>
         </Box>
       </Box>

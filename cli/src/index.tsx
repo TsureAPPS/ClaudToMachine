@@ -27,9 +27,9 @@ function printHelp(): void {
 Puente local entre Chrome y tu terminal para ejecutar comandos de Claude.
 
 Uso:
-  claudtomachine [opciones]
-  claudtomachine install-extension [--dir <ruta>] [--open] [--no-copy]
-  claudtomachine mcp [--port <puerto>] [--token <secreto>]
+  claudia [opciones]
+  claudia install-extension [--dir <ruta>] [--open] [--no-copy]
+  claudia mcp [--port <puerto>] [--token <secreto>]
 
 Comandos:
   (por defecto)          Inicia el servidor local y la interfaz interactiva (React Ink)
@@ -41,7 +41,7 @@ Opciones del servidor:
   -t, --token <secreto>  Token de sesión fijo (por defecto se genera uno aleatorio)
   -c, --cwd <ruta>       Directorio inicial de ejecución (por defecto: directorio actual)
   -a, --auto             Ejecutar comandos automáticamente sin confirmación manual
-  -m, --mode <panel>     Panel inicial de la TUI: menu | install | logs | remote | mcp | agent (por defecto: menu)
+  -m, --mode <panel>     Panel inicial de la TUI: remote | config | logs | mcp | agent | install (por defecto: remote)
       --strict-token     Desactivar auto-vinculación y exigir copiar el token a mano
       --headless         Ejecutar sin interfaz React Ink (ideal para scripts/pruebas)
       --timeout <ms>     Tiempo máximo por comando en ms (por defecto: ${DEFAULT_TIMEOUT_MS})
@@ -112,7 +112,7 @@ function parseArgs(argv: string[]): ServerConfig {
   let autoPair = true;
   let headless = false;
   let timeoutMs = DEFAULT_TIMEOUT_MS;
-  let initialMode: TuiMode = 'menu';
+  let initialMode: TuiMode = 'remote';
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -168,15 +168,19 @@ function parseArgs(argv: string[]): ServerConfig {
       case '-m':
       case '--mode': {
         const raw = (argv[++i] ?? '').trim().toLowerCase();
+        if (raw === 'menu') {
+          initialMode = 'config';
+          break;
+        }
         if (
-          raw !== 'menu' &&
+          raw !== 'remote' &&
+          raw !== 'config' &&
           raw !== 'install' &&
           raw !== 'logs' &&
-          raw !== 'remote' &&
           raw !== 'mcp' &&
           raw !== 'agent'
         ) {
-          console.error('Error: --mode debe ser uno de: menu, install, logs, remote, mcp, agent.');
+          console.error('Error: --mode debe ser uno de: remote, config, logs, mcp, agent, install.');
           process.exit(2);
         }
         initialMode = raw;
@@ -230,7 +234,7 @@ async function runMcpCommand(argv: string[]): Promise<void> {
         console.log(`${APP_NAME} v${APP_VERSION} — Puente MCP por stdio
 
 Uso:
-  claudtomachine mcp [--port <puerto>] [--token <secreto>]
+  claudia mcp [--port <puerto>] [--token <secreto>]
 
 Conecta cualquier cliente MCP (Antigravity, Claude Desktop, Cursor, OpenCode, VS Code)
 al servidor local activo de ClaudToMachine. Si se omiten --port y --token, detecta
@@ -332,7 +336,7 @@ async function main(): Promise<void> {
   render(
     React.createElement(ClaudToMachineApp, {
       controller,
-      initialMode: config.initialMode ?? 'menu',
+      initialMode: config.initialMode ?? 'remote',
     }),
   );
 }

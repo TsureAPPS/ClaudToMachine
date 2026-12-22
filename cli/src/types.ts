@@ -6,7 +6,7 @@ export const DEFAULT_TIMEOUT_MS = 30_000;
 export const MAX_TIMEOUT_MS = 120_000;
 export const MAX_OUTPUT_BYTES = 64 * 1024;
 
-export type TuiMode = 'menu' | 'install' | 'logs' | 'remote' | 'mcp' | 'agent';
+export type TuiMode = 'remote' | 'config' | 'install' | 'logs' | 'mcp' | 'agent';
 
 export type AcpAgentStatus =
   | 'disconnected'
@@ -74,6 +74,8 @@ export interface AcpAgentSnapshot {
   sessionId: string | null;
   cwd: string;
   autoApprovePermissions: boolean;
+  autoApproveMode: TimedAutoApproveMode;
+  autoApproveExpiresAt: string | null;
   maxToolCalls: number;
   stallTimeoutMs: number;
   currentModel: string | null;
@@ -193,6 +195,9 @@ export interface RemoteOutboxMessage {
   createdAt: string;
 }
 
+export type TimedAutoApproveMode = 'none' | 'always' | '10m' | '30m' | '1h';
+export type McpAutoApproveMode = TimedAutoApproveMode;
+
 export interface McpToolCallEvent {
   id: string;
   tool: string;
@@ -245,6 +250,8 @@ export interface BridgeSnapshot {
   cwd: string;
   shell: string;
   autoApprove: boolean;
+  cliAutoApproveMode: TimedAutoApproveMode;
+  cliAutoApproveExpiresAt: string | null;
   autoPair: boolean;
   pairedOrigin: string | null;
   pendingJobs: CommandJob[];
@@ -256,6 +263,8 @@ export interface BridgeSnapshot {
   pendingOutgoing: RemoteOutboxMessage[];
   mcpEnabled: boolean;
   mcpRequireAuth: boolean;
+  mcpAutoApproveMode: McpAutoApproveMode;
+  mcpAutoApproveExpiresAt: string | null;
   mcpEvents: McpToolCallEvent[];
   mcpTasks: McpTaskItem[];
   mcpCallCount: number;

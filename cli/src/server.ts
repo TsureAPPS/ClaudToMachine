@@ -15,11 +15,13 @@ import {
   type ExecuteRequest,
   type ExecuteResponse,
   type HealthResponse,
+  type McpAutoApproveMode,
   type McpTaskItem,
   type McpToolCallEvent,
   type RemoteClaudeState,
   type RemoteOutboxMessage,
   type ServerConfig,
+  type TimedAutoApproveMode,
 } from './types.ts';
 
 const MAX_HISTORY = 50;
@@ -47,6 +49,7 @@ export interface BridgeController {
   approveJob(jobId: string): boolean;
   rejectJob(jobId: string, reason?: string): boolean;
   setAutoApprove(enabled: boolean): boolean;
+  setCliAutoApproveMode(mode: TimedAutoApproveMode): TimedAutoApproveMode;
   toggleAutoApprove(): boolean;
   clearHistory(): void;
   sendRemoteMessage(
@@ -63,6 +66,7 @@ export interface BridgeController {
   setMcpEnabled(enabled: boolean): boolean;
   toggleMcpEnabled(): boolean;
   toggleMcpRequireAuth(): boolean;
+  setMcpAutoApproveMode(mode: McpAutoApproveMode): McpAutoApproveMode;
   clearMcpHistory(): void;
   stop(): void;
 }
@@ -181,14 +185,92 @@ function sanitizeRemoteState(raw: unknown): RemoteClaudeState | null {
 export function createBridgeServer(config: ServerConfig): BridgeController {
   const startedAt = Date.now();
   const shellInfo = detectShell();
-  let autoApprove = config.autoApprove;
+  let cliAutoApproveMode: TimedAutoApproveMode = config.autoApprove ? 'always' : 'none';
+  let cliAutoApproveExpiresAt: number | null = null;
+  let cliAutoApproveTimer: ReturnType<typeof setTimeout> | null = null;
   let pairedOrigin: string | null = null;
   let lastExtensionSeenAt: string | null = null;
   let totalExecuted = 0;
 
   let mcpEnabled = true;
   let mcpRequireAuth = true;
+  let mcpAutoApproveMode: McpAutoApproveMode = 'none';
+  let mcpAutoApproveExpiresAt: number | null = null;
+  let mcpAutoApproveTimer: ReturnType<typeof setTimeout> | null = null;
   let mcpCallCount = 0;
+
+  function clearCliAutoApproveTimer(): void {
+    if (cliAutoApproveTimer) {
+      clearTimeout(cliAutoApproveTimer);
+      cliAutoApproveTimer = null;
+    }
+  }
+
+  function isCliAutoApproveActive(): boolean {
+    if (cliAutoApproveMode === 'always') return true;
+    if (cliAutoApproveMode === 'none') return false;
+    if (cliAutoApproveExpiresAt !== null && Date.now() < cliAutoApproveExpiresAt) {
+      return true;
+    }
+    cliAutoApproveMode = 'none';
+    cliAutoApproveExpiresAt = null;
+    clearCliAutoApproveTimer();
+    return false;
+  }
+
+  function clearMcpAutoApproveTimer(): void {
+    if (mcpAutoApproveTimer) {
+      clearTimeout(mcpAutoApproveTimer);
+      mcpAutoApproveTimer = null;
+    }
+  }
+
+  function isMcpAutoApproveActive(): boolean {
+    if (mcpAutoApproveMode === 'always') return true;
+    if (mcpAutoApproveMode === 'none') return false;
+    if (mcpAutoApproveExpiresAt !== null && Date.now() < mcpAutoApproveExpiresAt) {
+      return true;
+    }
+    // Expirado: volver a 'none' automáticamente
+    mcpAutoApproveMode = 'none';
+    mcpAutoApproveExpiresAt = null;
+    clearMcpAutoApproveTimer();
+    return false;
+  }
+
+  function setMcpAutoApproveMode(nextMode: McpAutoApproveMode): McpAutoApproveMode {
+    clearMcpAutoApproveTimer();
+    mcpAutoApproveMode = nextMode;
+    mcpAutoApproveExpiresAt = null;
+
+    const durationMap: Record<Exclude<McpAutoApproveMode, 'none' | 'always'>, number> = {
+      '10m': 10 * 60_000,
+      '30m': 30 * 60_000,
+      '1h': 60 * 60_000,
+    };
+
+    if (nextMode === '10m' || nextMode === '30m' || nextMode === '1h') {
+      const ms = durationMap[nextMode];
+      mcpAutoApproveExpiresAt = Date.now() + ms;
+      mcpAutoApproveTimer = setTimeout(() => {
+        mcpAutoApproveTimer = null;
+        mcpAutoApproveMode = 'none';
+        mcpAutoApproveExpiresAt = null;
+        emit();
+      }, ms);
+    }
+
+    if (nextMode !== 'none' && pendingMap.size > 0) {
+      for (const entry of Array.from(pendingMap.values())) {
+        if (entry.job.source.startsWith('mcp')) {
+          entry.resolveDecision(true);
+        }
+      }
+    }
+
+    emit();
+    return mcpAutoApproveMode;
+  }
 
   const history: CommandJob[] = [];
   const pendingMap = new Map<string, PendingApproval>();
@@ -202,13 +284,19 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
   const acpAgent = createAcpAgentManager(config.cwd);
 
   function getSnapshot(): BridgeSnapshot {
+    const cliAutoActive = isCliAutoApproveActive();
     return {
       host: config.host,
       port: config.port,
       token: config.token,
       cwd: config.cwd,
       shell: shellInfo.label,
-      autoApprove,
+      autoApprove: cliAutoActive,
+      cliAutoApproveMode: cliAutoActive ? cliAutoApproveMode : 'none',
+      cliAutoApproveExpiresAt:
+        cliAutoApproveExpiresAt !== null && Date.now() < cliAutoApproveExpiresAt
+          ? new Date(cliAutoApproveExpiresAt).toISOString()
+          : null,
       autoPair: config.autoPair,
       pairedOrigin,
       pendingJobs: Array.from(pendingMap.values()).map((entry) => ({ ...entry.job })),
@@ -226,6 +314,11 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
       pendingOutgoing: pendingOutgoing.map((m) => ({ ...m })),
       mcpEnabled,
       mcpRequireAuth,
+      mcpAutoApproveMode: isMcpAutoApproveActive() ? mcpAutoApproveMode : 'none',
+      mcpAutoApproveExpiresAt:
+        mcpAutoApproveExpiresAt !== null && Date.now() < mcpAutoApproveExpiresAt
+          ? new Date(mcpAutoApproveExpiresAt).toISOString()
+          : null,
       mcpEvents: mcpEvents.map((e) => ({ ...e })),
       mcpTasks: mcpTasks.map((t) => ({ ...t })),
       mcpCallCount,
@@ -384,19 +477,23 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
       };
     }
 
+    const jobSource = typeof body.source === 'string' && body.source ? body.source : 'chrome-extension';
+    const shouldAutoApprove =
+      isCliAutoApproveActive() || (jobSource.startsWith('mcp') && isMcpAutoApproveActive());
+
     const jobId = `job_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
     const job: CommandJob = {
       id: jobId,
       command,
       cwd: targetCwd,
-      source: typeof body.source === 'string' && body.source ? body.source : 'chrome-extension',
-      status: autoApprove ? 'running' : 'pending_approval',
+      source: jobSource,
+      status: shouldAutoApprove ? 'running' : 'pending_approval',
       createdAt: new Date().toISOString(),
     };
 
     pushHistory(job);
 
-    if (!autoApprove) {
+    if (!shouldAutoApprove) {
       const decision = await waitForApproval(job);
       if (!decision.approved) {
         job.status = 'rejected';
@@ -500,15 +597,56 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
     return true;
   }
 
-  function setAutoApprove(enabled: boolean): boolean {
-    autoApprove = Boolean(enabled);
-    if (autoApprove && pendingMap.size > 0) {
+  function broadcastCliAutoApproveSync(): void {
+    const active = isCliAutoApproveActive();
+    broadcastWs({
+      type: 'cli_auto_approve_sync',
+      enabled: active,
+      mode: active ? cliAutoApproveMode : 'none',
+      expiresAt:
+        cliAutoApproveExpiresAt !== null && Date.now() < cliAutoApproveExpiresAt
+          ? new Date(cliAutoApproveExpiresAt).toISOString()
+          : null,
+    });
+  }
+
+  function setCliAutoApproveMode(nextMode: TimedAutoApproveMode): TimedAutoApproveMode {
+    clearCliAutoApproveTimer();
+    cliAutoApproveMode = nextMode;
+    cliAutoApproveExpiresAt = null;
+
+    const durationMap: Record<Exclude<TimedAutoApproveMode, 'none' | 'always'>, number> = {
+      '10m': 10 * 60_000,
+      '30m': 30 * 60_000,
+      '1h': 60 * 60_000,
+    };
+
+    if (nextMode === '10m' || nextMode === '30m' || nextMode === '1h') {
+      const ms = durationMap[nextMode];
+      cliAutoApproveExpiresAt = Date.now() + ms;
+      cliAutoApproveTimer = setTimeout(() => {
+        cliAutoApproveTimer = null;
+        cliAutoApproveMode = 'none';
+        cliAutoApproveExpiresAt = null;
+        broadcastCliAutoApproveSync();
+        emit();
+      }, ms);
+    }
+
+    if (nextMode !== 'none' && pendingMap.size > 0) {
       for (const entry of Array.from(pendingMap.values())) {
         entry.resolveDecision(true);
       }
     }
+
+    broadcastCliAutoApproveSync();
     emit();
-    return autoApprove;
+    return cliAutoApproveMode;
+  }
+
+  function setAutoApprove(enabled: boolean): boolean {
+    setCliAutoApproveMode(enabled ? 'always' : 'none');
+    return isCliAutoApproveActive();
   }
 
   function sendRemoteMessage(
@@ -724,6 +862,7 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
         source: 'mcp',
         maxToolCalls: params.maxToolCalls,
         stallTimeoutMs: params.stallTimeoutMs,
+        autoApprovePermissions: isMcpAutoApproveActive(),
       });
     },
     logToolStart(tool, transport, summary) {
@@ -766,6 +905,18 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
         }
         try {
           ws.send(JSON.stringify({ type: 'remote_request_sync' }));
+          const cliActive = isCliAutoApproveActive();
+          ws.send(
+            JSON.stringify({
+              type: 'cli_auto_approve_sync',
+              enabled: cliActive,
+              mode: cliActive ? cliAutoApproveMode : 'none',
+              expiresAt:
+                cliAutoApproveExpiresAt !== null && Date.now() < cliAutoApproveExpiresAt
+                  ? new Date(cliAutoApproveExpiresAt).toISOString()
+                  : null,
+            }),
+          );
         } catch {
           // Ignorar
         }
@@ -888,7 +1039,7 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
           arch: process.arch,
           shell: shellInfo.label,
           cwd: config.cwd,
-          autoApprove,
+          autoApprove: isCliAutoApproveActive(),
           autoPair: config.autoPair,
           pendingCount: pendingMap.size,
           authValid,
@@ -936,7 +1087,7 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
             version: APP_VERSION,
             port: config.port,
             token: config.token,
-            autoApprove,
+            autoApprove: isCliAutoApproveActive(),
             shell: shellInfo.label,
             cwd: config.cwd,
             platform: process.platform,
@@ -1058,7 +1209,7 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
         return jsonResponse(
           {
             ok: true,
-            autoApprove,
+            autoApprove: isCliAutoApproveActive(),
             pendingCount: pendingMap.size,
           },
           origin,
@@ -1186,8 +1337,9 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
     approveJob,
     rejectJob,
     setAutoApprove,
+    setCliAutoApproveMode,
     toggleAutoApprove() {
-      return setAutoApprove(!autoApprove);
+      return setAutoApprove(!isCliAutoApproveActive());
     },
     clearHistory() {
       history.length = 0;
@@ -1216,12 +1368,15 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
       emit();
       return mcpRequireAuth;
     },
+    setMcpAutoApproveMode,
     clearMcpHistory() {
       mcpEvents.length = 0;
       mcpTasks.length = 0;
       emit();
     },
     stop() {
+      clearCliAutoApproveTimer();
+      clearMcpAutoApproveTimer();
       acpAgent.disconnect();
       clearActiveSession(process.pid);
       for (const entry of pendingMap.values()) {
