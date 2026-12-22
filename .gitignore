@@ -13,6 +13,7 @@ cli/node_modules/
 .DS_Store
 Thumbs.db
 
-# Local env & secrets
+# Local env, secrets & session notes
 .env
 .env.local
+SESSION_NOTES.md
