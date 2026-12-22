@@ -185,23 +185,31 @@ claudia</code></pre>
 
           <div class="tab-panel" data-panel="windows" role="tabpanel">
             <div class="install-step">
-              <div class="step-label"><span>1. Instalar o actualizar en PowerShell</span></div>
+              <div class="step-label"><span>1. PowerShell (recomendado, sin <code>| iex</code>)</span></div>
               <div class="code-box">
-                <pre><code id="cmd-win">irm https://tsureapps.github.io/ClaudToMachine/install.ps1 | iex</code></pre>
+                <pre><code id="cmd-win">curl.exe -fsSL https://tsureapps.github.io/ClaudToMachine/install.ps1 -o "$env:TEMP\claudia-install.ps1"; powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\claudia-install.ps1"</code></pre>
                 <button type="button" class="copy-btn" data-copy="cmd-win">Copiar</button>
               </div>
             </div>
 
             <div class="install-step">
-              <div class="step-label"><span>Alternativa con <code>curl.exe</code></span></div>
+              <div class="step-label"><span>Alternativa CMD puro (sin PowerShell ni <code>iex</code>)</span></div>
               <div class="code-box">
-                <pre><code id="cmd-win-curl">curl.exe -fsSL https://tsureapps.github.io/ClaudToMachine/install.ps1 | powershell -NoProfile -ExecutionPolicy Bypass -Command -</code></pre>
+                <pre><code id="cmd-win-cmd">curl -fsSL https://tsureapps.github.io/ClaudToMachine/install.cmd -o "%TEMP%\claudia-install.cmd" &amp;&amp; "%TEMP%\claudia-install.cmd"</code></pre>
+                <button type="button" class="copy-btn" data-copy="cmd-win-cmd">Copiar</button>
+              </div>
+            </div>
+
+            <div class="install-step">
+              <div class="step-label"><span>Alternativa corta con <code>irm | iex</code> (si tu terminal lo permite)</span></div>
+              <div class="code-box">
+                <pre><code id="cmd-win-curl">irm https://tsureapps.github.io/ClaudToMachine/install.ps1 | iex</code></pre>
                 <button type="button" class="copy-btn" data-copy="cmd-win-curl">Copiar</button>
               </div>
             </div>
 
             <div class="install-step">
-              <div class="step-label"><span>2. Extraer la extensión de Chrome e iniciar</span></div>
+              <div class="step-label"><span>2. Iniciar <code>claudia</code> (y extraer la extensión con <code>/extencion</code>)</span></div>
               <div class="code-box">
                 <pre><code id="cmd-win-ext">claudia install-extension --open
 claudia</code></pre>
@@ -212,8 +220,8 @@ claudia</code></pre>
             <div class="message-bar" style="margin-top: 1rem;">
               <span class="message-bar__icon" aria-hidden="true">i</span>
               <div>
-                <strong>Sin administrador:</strong> instala en <code>%LOCALAPPDATA%\ClaudToMachine\</code>
-                y actualiza el <code>PATH</code> de usuario automáticamente.
+                <strong>Sin administrador ni <code>| iex</code>:</strong> instala <code>claudia.exe</code> en
+                <code>%LOCALAPPDATA%\ClaudToMachine\</code> y actualiza el <code>PATH</code> de usuario automáticamente.
               </div>
             </div>
           </div>
