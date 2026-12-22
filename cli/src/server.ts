@@ -2,7 +2,11 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { resolve } from 'node:path';
+import type { ServerWebSocket } from 'bun';
+import { createAcpAgentManager, type AcpAgentController } from './acp-client.ts';
 import { detectShell, executeCommand } from './executor.ts';
+import { handleMcpJsonRpcRequest, type McpExecutionBridge } from './mcp.ts';
+import { clearActiveSession, writeActiveSession } from './session-store.ts';
 import {
   APP_NAME,
   APP_VERSION,
@@ -11,10 +15,17 @@ import {
   type ExecuteRequest,
   type ExecuteResponse,
   type HealthResponse,
+  type McpTaskItem,
+  type McpToolCallEvent,
+  type RemoteClaudeState,
+  type RemoteOutboxMessage,
   type ServerConfig,
 } from './types.ts';
 
 const MAX_HISTORY = 50;
+const MAX_OUTGOING = 15;
+const MAX_MCP_EVENTS = 40;
+const MAX_MCP_TASKS = 30;
 const APPROVAL_TIMEOUT_MS = 120_000;
 
 interface PendingApproval {
@@ -23,8 +34,14 @@ interface PendingApproval {
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface WsClientData {
+  origin: string | null;
+  connectedAt: string;
+}
+
 export interface BridgeController {
-  readonly server: ReturnType<typeof Bun.serve>;
+  readonly server: ReturnType<typeof Bun.serve<WsClientData>>;
+  readonly acp: AcpAgentController;
   getSnapshot(): BridgeSnapshot;
   subscribe(listener: (snapshot: BridgeSnapshot) => void): () => void;
   approveJob(jobId: string): boolean;
@@ -32,6 +49,21 @@ export interface BridgeController {
   setAutoApprove(enabled: boolean): boolean;
   toggleAutoApprove(): boolean;
   clearHistory(): void;
+  sendRemoteMessage(
+    text: string,
+    options?: { mode?: 'append' | 'replace'; autoSend?: boolean; prependProtocol?: boolean },
+  ): { ok: boolean; id?: string; error?: string };
+  sendRemotePrompt(): { ok: boolean; id?: string; error?: string };
+  sendRemoteDockAction(
+    action: 'approve' | 'reject' | 'pause' | 'reset' | 'resume',
+    itemId?: string,
+  ): boolean;
+  requestRemoteSync(): void;
+  clearRemoteOutgoing(): void;
+  setMcpEnabled(enabled: boolean): boolean;
+  toggleMcpEnabled(): boolean;
+  toggleMcpRequireAuth(): boolean;
+  clearMcpHistory(): void;
   stop(): void;
 }
 
@@ -75,7 +107,7 @@ function isAllowedOrigin(origin: string | null): boolean {
 function buildCorsHeaders(origin: string | null): Record<string, string> {
   const headers: Record<string, string> = {
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-CTM-Token',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-CTM-Token, X-CTM-MCP-Transport',
     'Access-Control-Max-Age': '600',
     Vary: 'Origin',
   };
@@ -101,6 +133,51 @@ function jsonResponse(
   });
 }
 
+function sanitizeRemoteState(raw: unknown): RemoteClaudeState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const src = raw as Record<string, unknown>;
+  const rawMessages = Array.isArray(src.messages) ? src.messages : [];
+  const messages = rawMessages
+    .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+    .slice(-25)
+    .map((m, idx) => ({
+      id: typeof m.id === 'string' && m.id ? m.id : `msg_${idx}`,
+      role: m.role === 'human' ? ('human' as const) : ('assistant' as const),
+      text: typeof m.text === 'string' ? m.text.slice(0, 24_000) : '',
+      streaming: Boolean(m.streaming),
+      turnKey: typeof m.turnKey === 'string' ? m.turnKey : undefined,
+    }));
+
+  let pendingConfirm: RemoteClaudeState['pendingConfirm'] = null;
+  if (src.pendingConfirm && typeof src.pendingConfirm === 'object') {
+    const pc = src.pendingConfirm as Record<string, unknown>;
+    if (typeof pc.itemId === 'string' && typeof pc.command === 'string') {
+      pendingConfirm = {
+        itemId: pc.itemId,
+        command: pc.command,
+        reason: typeof pc.reason === 'string' ? pc.reason : '',
+        confirmReason: typeof pc.confirmReason === 'string' ? pc.confirmReason : 'Requiere confirmación',
+      };
+    }
+  }
+
+  return {
+    connected: Boolean(src.connected),
+    claudeReady: Boolean(src.claudeReady),
+    convId: typeof src.convId === 'string' ? src.convId : null,
+    convTitle: typeof src.convTitle === 'string' && src.convTitle.trim() ? src.convTitle.trim() : 'Claude',
+    url: typeof src.url === 'string' ? src.url : '',
+    streaming: Boolean(src.streaming),
+    messages,
+    pendingConfirm,
+    chainPausedReason: typeof src.chainPausedReason === 'string' ? src.chainPausedReason : null,
+    chainSteps: typeof src.chainSteps === 'number' && Number.isFinite(src.chainSteps) ? src.chainSteps : 0,
+    maxChainSteps:
+      typeof src.maxChainSteps === 'number' && Number.isFinite(src.maxChainSteps) ? src.maxChainSteps : 5,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
 export function createBridgeServer(config: ServerConfig): BridgeController {
   const startedAt = Date.now();
   const shellInfo = detectShell();
@@ -109,9 +186,20 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
   let lastExtensionSeenAt: string | null = null;
   let totalExecuted = 0;
 
+  let mcpEnabled = true;
+  let mcpRequireAuth = true;
+  let mcpCallCount = 0;
+
   const history: CommandJob[] = [];
   const pendingMap = new Map<string, PendingApproval>();
   const listeners = new Set<(snapshot: BridgeSnapshot) => void>();
+
+  const wsClients = new Set<ServerWebSocket<WsClientData>>();
+  let remoteState: RemoteClaudeState | null = null;
+  const pendingOutgoing: RemoteOutboxMessage[] = [];
+  const mcpEvents: McpToolCallEvent[] = [];
+  const mcpTasks: McpTaskItem[] = [];
+  const acpAgent = createAcpAgentManager(config.cwd);
 
   function getSnapshot(): BridgeSnapshot {
     return {
@@ -127,7 +215,31 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
       history: history.map((item) => ({ ...item })),
       lastExtensionSeenAt,
       totalExecuted,
+      remoteConnected: wsClients.size > 0,
+      remoteState: remoteState
+        ? {
+            ...remoteState,
+            messages: remoteState.messages.map((m) => ({ ...m })),
+            pendingConfirm: remoteState.pendingConfirm ? { ...remoteState.pendingConfirm } : null,
+          }
+        : null,
+      pendingOutgoing: pendingOutgoing.map((m) => ({ ...m })),
+      mcpEnabled,
+      mcpRequireAuth,
+      mcpEvents: mcpEvents.map((e) => ({ ...e })),
+      mcpTasks: mcpTasks.map((t) => ({ ...t })),
+      mcpCallCount,
+      acp: acpAgent.getSnapshot(),
     };
+  }
+
+  let acpSubscribed = false;
+  function ensureAcpSubscription(): void {
+    if (acpSubscribed) return;
+    acpSubscribed = true;
+    acpAgent.subscribe(() => {
+      emit();
+    });
   }
 
   function emit(): void {
@@ -147,6 +259,48 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
         history.length = MAX_HISTORY;
       }
     }
+    emit();
+  }
+
+  function broadcastWs(payload: Record<string, unknown>): boolean {
+    if (wsClients.size === 0) return false;
+    const raw = JSON.stringify(payload);
+    let sentAny = false;
+    for (const ws of Array.from(wsClients)) {
+      try {
+        ws.send(raw);
+        sentAny = true;
+      } catch {
+        wsClients.delete(ws);
+      }
+    }
+    return sentAny;
+  }
+
+  function pruneMirroredOutgoing(nextState: RemoteClaudeState): void {
+    if (pendingOutgoing.length === 0) return;
+    const humanTexts = nextState.messages
+      .filter((m) => m.role === 'human')
+      .map((m) => m.text.trim());
+
+    for (let i = pendingOutgoing.length - 1; i >= 0; i -= 1) {
+      const item = pendingOutgoing[i];
+      if (!item) continue;
+      if (item.status === 'sent') {
+        const needle = item.text.trim().slice(0, 60);
+        const alreadyInChat = needle.length > 0 && humanTexts.some((t) => t.includes(needle));
+        const ageMs = Date.now() - Date.parse(item.createdAt);
+        if (alreadyInChat || ageMs > 10_000) {
+          pendingOutgoing.splice(i, 1);
+        }
+      }
+    }
+  }
+
+  function applyRemoteState(next: RemoteClaudeState): void {
+    remoteState = next;
+    lastExtensionSeenAt = new Date().toISOString();
+    pruneMirroredOutgoing(next);
     emit();
   }
 
@@ -176,6 +330,162 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
     });
   }
 
+  async function executeManagedCommand(body: ExecuteRequest): Promise<{
+    status: number;
+    payload: ExecuteResponse;
+  }> {
+    const command = typeof body.command === 'string' ? body.command.trim() : '';
+    if (!command) {
+      return {
+        status: 400,
+        payload: {
+          id: 'err_empty',
+          ok: false,
+          error: 'El campo "command" no puede estar vacío.',
+          command: '',
+          cwd: config.cwd,
+          shell: shellInfo.label,
+          exitCode: -1,
+          stdout: '',
+          stderr: '',
+          timedOut: false,
+          truncated: false,
+          durationMs: 0,
+          formattedForClaude: '',
+          timestamp: new Date().toISOString(),
+        },
+      };
+    }
+
+    const targetCwd =
+      typeof body.cwd === 'string' && body.cwd.trim().length > 0
+        ? resolve(config.cwd, body.cwd.trim())
+        : config.cwd;
+
+    if (!existsSync(targetCwd) || !statSync(targetCwd).isDirectory()) {
+      return {
+        status: 400,
+        payload: {
+          id: 'err_cwd',
+          ok: false,
+          error: `El directorio de trabajo no existe: ${targetCwd}`,
+          command,
+          cwd: targetCwd,
+          shell: shellInfo.label,
+          exitCode: -1,
+          stdout: '',
+          stderr: '',
+          timedOut: false,
+          truncated: false,
+          durationMs: 0,
+          formattedForClaude: '',
+          timestamp: new Date().toISOString(),
+        },
+      };
+    }
+
+    const jobId = `job_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
+    const job: CommandJob = {
+      id: jobId,
+      command,
+      cwd: targetCwd,
+      source: typeof body.source === 'string' && body.source ? body.source : 'chrome-extension',
+      status: autoApprove ? 'running' : 'pending_approval',
+      createdAt: new Date().toISOString(),
+    };
+
+    pushHistory(job);
+
+    if (!autoApprove) {
+      const decision = await waitForApproval(job);
+      if (!decision.approved) {
+        job.status = 'rejected';
+        job.finishedAt = new Date().toISOString();
+        job.error = decision.reason ?? 'Comando rechazado.';
+        pushHistory(job);
+
+        return {
+          status: 403,
+          payload: {
+            id: job.id,
+            ok: false,
+            rejected: true,
+            error: job.error,
+            command: job.command,
+            cwd: job.cwd,
+            shell: shellInfo.label,
+            exitCode: -1,
+            stdout: '',
+            stderr: job.error,
+            timedOut: false,
+            truncated: false,
+            durationMs: 0,
+            formattedForClaude: `Comando rechazado por el usuario:\n\`\`\`text\n${job.command}\n\`\`\``,
+            timestamp: job.finishedAt,
+          },
+        };
+      }
+    }
+
+    job.status = 'running';
+    pushHistory(job);
+
+    try {
+      const result = await executeCommand(command, {
+        cwd: targetCwd,
+        timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : config.timeoutMs,
+      });
+
+      totalExecuted += 1;
+      job.status = result.exitCode === 0 && !result.timedOut ? 'completed' : 'failed';
+      job.finishedAt = new Date().toISOString();
+      job.exitCode = result.exitCode;
+      job.durationMs = result.durationMs;
+      job.stdout = result.stdout;
+      job.stderr = result.stderr;
+      job.timedOut = result.timedOut;
+      job.formattedForClaude = result.formattedForClaude;
+      pushHistory(job);
+
+      return {
+        status: 200,
+        payload: {
+          ...result,
+          id: job.id,
+          ok: result.exitCode === 0 && !result.timedOut,
+          command: job.command,
+          timestamp: job.finishedAt,
+        },
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      job.status = 'failed';
+      job.finishedAt = new Date().toISOString();
+      job.error = message;
+      pushHistory(job);
+
+      return {
+        status: 500,
+        payload: {
+          id: job.id,
+          ok: false,
+          command: job.command,
+          cwd: job.cwd,
+          shell: shellInfo.label,
+          exitCode: -1,
+          stdout: '',
+          stderr: message,
+          timedOut: false,
+          truncated: false,
+          durationMs: 0,
+          formattedForClaude: '',
+          error: message,
+          timestamp: job.finishedAt,
+        },
+      };
+    }
+  }
+
   function approveJob(jobId: string): boolean {
     const entry = pendingMap.get(jobId);
     if (!entry) return false;
@@ -201,10 +511,326 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
     return autoApprove;
   }
 
-  const server = Bun.serve({
+  function sendRemoteMessage(
+    text: string,
+    options?: { mode?: 'append' | 'replace'; autoSend?: boolean; prependProtocol?: boolean },
+  ): { ok: boolean; id?: string; error?: string } {
+    const clean = text.trim();
+    if (!clean) return { ok: false, error: 'El mensaje está vacío.' };
+    if (wsClients.size === 0) {
+      return {
+        ok: false,
+        error: 'Extensión de Chrome no conectada por WebSocket. Abre https://claude.ai en Chrome.',
+      };
+    }
+
+    const id = `rem_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
+    const entry: RemoteOutboxMessage = {
+      id,
+      text: clean,
+      status: 'sending',
+      createdAt: new Date().toISOString(),
+    };
+    pendingOutgoing.push(entry);
+    if (pendingOutgoing.length > MAX_OUTGOING) {
+      pendingOutgoing.splice(0, pendingOutgoing.length - MAX_OUTGOING);
+    }
+
+    const sent = broadcastWs({
+      type: 'remote_send',
+      id,
+      text: clean,
+      mode: options?.mode ?? 'replace',
+      autoSend: options?.autoSend !== false,
+      prependProtocol: Boolean(options?.prependProtocol),
+    });
+
+    if (!sent) {
+      entry.status = 'failed';
+      entry.error = 'No se pudo enviar al puente de Chrome.';
+      emit();
+      return { ok: false, id, error: entry.error };
+    }
+
+    emit();
+    return { ok: true, id };
+  }
+
+  function sendRemotePrompt(): { ok: boolean; id?: string; error?: string } {
+    if (wsClients.size === 0) {
+      return {
+        ok: false,
+        error: 'Extensión de Chrome no conectada. Abre https://claude.ai primero.',
+      };
+    }
+    const id = `rem_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
+    const sent = broadcastWs({
+      type: 'remote_send_prompt',
+      id,
+    });
+    if (!sent) {
+      return { ok: false, id, error: 'No se pudo solicitar el envío del protocolo CTM.' };
+    }
+    return { ok: true, id };
+  }
+
+  function sendRemoteDockAction(
+    action: 'approve' | 'reject' | 'pause' | 'reset' | 'resume',
+    itemId?: string,
+  ): boolean {
+    return broadcastWs({
+      type: 'remote_dock_action',
+      action,
+      itemId: itemId ?? null,
+    });
+  }
+
+  function requestRemoteSync(): void {
+    broadcastWs({ type: 'remote_request_sync' });
+  }
+
+  async function waitForClaudeReplyFromMcp(
+    baseAssistantCount: number,
+    baseLastId: string | null,
+    timeoutMs: number,
+  ): Promise<{ ok: boolean; reply?: string; error?: string }> {
+    const clampedTimeout = Math.min(180_000, Math.max(5_000, timeoutMs));
+    const deadline = Date.now() + clampedTimeout;
+    let sawNewOrStreaming = false;
+    let settledAt = 0;
+
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 350));
+      const rs = remoteState;
+      if (!rs) continue;
+
+      const assistants = rs.messages.filter((m) => m.role === 'assistant');
+      const lastAssistant = assistants[assistants.length - 1] ?? null;
+      const hasNew =
+        assistants.length > baseAssistantCount ||
+        Boolean(lastAssistant && lastAssistant.id !== baseLastId);
+
+      if (rs.streaming || hasNew) {
+        sawNewOrStreaming = true;
+      }
+
+      const runningCmd = history.some((j) => j.status === 'running' || j.status === 'pending_approval');
+
+      if (sawNewOrStreaming && !rs.streaming && !runningCmd && lastAssistant && lastAssistant.text.trim()) {
+        if (!settledAt) {
+          settledAt = Date.now();
+        } else if (Date.now() - settledAt >= 1200) {
+          return { ok: true, reply: lastAssistant.text.trim() };
+        }
+      } else {
+        settledAt = 0;
+      }
+    }
+
+    const fallbackAssistants = (remoteState?.messages ?? []).filter((m) => m.role === 'assistant');
+    const last = fallbackAssistants[fallbackAssistants.length - 1];
+    if (sawNewOrStreaming && last?.text.trim()) {
+      return { ok: true, reply: last.text.trim() };
+    }
+    return { ok: false, error: 'Tiempo de espera agotado esperando la respuesta de Claude.' };
+  }
+
+  const mcpBridge: McpExecutionBridge = {
+    getSnapshot,
+    async executeCommandFromMcp(params) {
+      const { payload } = await executeManagedCommand({
+        command: params.command,
+        cwd: params.cwd,
+        timeoutMs: params.timeoutMs,
+        source: params.source,
+      });
+      return payload;
+    },
+    async sendTaskToClaude(params) {
+      const prevAssistants = (remoteState?.messages ?? []).filter((m) => m.role === 'assistant');
+      const baseCount = prevAssistants.length;
+      const baseLastId = prevAssistants[prevAssistants.length - 1]?.id ?? null;
+
+      const sent = sendRemoteMessage(params.message, { mode: 'replace', autoSend: true });
+      if (!sent.ok) {
+        return { ok: false, sent: false, error: sent.error };
+      }
+
+      if (!params.waitForReply) {
+        return { ok: true, sent: true };
+      }
+
+      const waited = await waitForClaudeReplyFromMcp(
+        baseCount,
+        baseLastId,
+        params.timeoutMs ?? 60_000,
+      );
+      return {
+        ok: waited.ok,
+        sent: true,
+        reply: waited.reply,
+        error: waited.error,
+      };
+    },
+    sendCtmProtocol() {
+      return sendRemotePrompt();
+    },
+    async recordTask(params) {
+      const task: McpTaskItem = {
+        id: `task_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`,
+        title: params.title,
+        instructions: params.instructions,
+        command: params.command,
+        status: params.executeNow || params.sendToClaude ? 'running' : 'queued',
+        createdAt: new Date().toISOString(),
+      };
+      mcpTasks.unshift(task);
+      if (mcpTasks.length > MAX_MCP_TASKS) {
+        mcpTasks.length = MAX_MCP_TASKS;
+      }
+      emit();
+
+      if (params.executeNow && params.command) {
+        const { payload } = await executeManagedCommand({
+          command: params.command,
+          source: 'mcp-task',
+        });
+        task.status = payload.ok ? 'completed' : 'failed';
+        task.finishedAt = new Date().toISOString();
+        task.result = payload.ok
+          ? (payload.stdout || '(sin salida)').slice(0, 800)
+          : payload.error || payload.stderr || `exit ${payload.exitCode}`;
+        emit();
+        return { ...task };
+      }
+
+      if (params.sendToClaude) {
+        const composed = `Tarea desde agente externo MCP: **${params.title}**\n\n${params.instructions}${
+          params.command ? `\n\nComando sugerido:\n\`\`\`\n${params.command}\n\`\`\`` : ''
+        }`;
+        const sent = sendRemoteMessage(composed, { mode: 'replace', autoSend: true });
+        task.status = sent.ok ? 'completed' : 'failed';
+        task.finishedAt = new Date().toISOString();
+        task.result = sent.ok ? 'Enviada al chat abierto de Claude.' : sent.error;
+        emit();
+        return { ...task };
+      }
+
+      return { ...task };
+    },
+    async delegateToAcpAgent(params) {
+      return await acpAgent.delegateTask({
+        prompt: params.prompt,
+        source: 'mcp',
+        maxToolCalls: params.maxToolCalls,
+        stallTimeoutMs: params.stallTimeoutMs,
+      });
+    },
+    logToolStart(tool, transport, summary) {
+      const id = `mcp_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
+      mcpCallCount += 1;
+      mcpEvents.unshift({
+        id,
+        tool,
+        transport,
+        summary,
+        status: 'running',
+        createdAt: new Date().toISOString(),
+      });
+      if (mcpEvents.length > MAX_MCP_EVENTS) {
+        mcpEvents.length = MAX_MCP_EVENTS;
+      }
+      emit();
+      return id;
+    },
+    logToolFinish(eventId, ok, durationMs, error) {
+      const ev = mcpEvents.find((e) => e.id === eventId);
+      if (ev) {
+        ev.status = ok ? 'ok' : 'error';
+        ev.durationMs = durationMs;
+        if (error) ev.error = error;
+        emit();
+      }
+    },
+  };
+
+  const server = Bun.serve<WsClientData>({
     hostname: config.host,
     port: config.port,
-    async fetch(req: Request): Promise<Response> {
+    websocket: {
+      open(ws) {
+        wsClients.add(ws);
+        lastExtensionSeenAt = new Date().toISOString();
+        if (isExtensionOrigin(ws.data.origin)) {
+          pairedOrigin = ws.data.origin;
+        }
+        try {
+          ws.send(JSON.stringify({ type: 'remote_request_sync' }));
+        } catch {
+          // Ignorar
+        }
+        emit();
+      },
+      message(ws, raw) {
+        lastExtensionSeenAt = new Date().toISOString();
+        const text = typeof raw === 'string' ? raw : Buffer.from(raw).toString('utf8');
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(text) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+
+        if (msg.type === 'ping') {
+          try {
+            ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+          } catch {
+            // Ignorar
+          }
+          return;
+        }
+
+        if (msg.type === 'remote_claude_state') {
+          const parsed = sanitizeRemoteState(msg.state);
+          if (parsed) {
+            applyRemoteState(parsed);
+          }
+          return;
+        }
+
+        if (msg.type === 'remote_send_ack') {
+          const id = typeof msg.id === 'string' ? msg.id : '';
+          const entry = pendingOutgoing.find((item) => item.id === id);
+          if (entry) {
+            if (msg.ok && msg.sent) {
+              entry.status = 'sent';
+              entry.error = undefined;
+            } else {
+              entry.status = 'failed';
+              entry.error =
+                typeof msg.error === 'string' && msg.error
+                  ? msg.error
+                  : 'No se pudo enviar el mensaje a Claude.';
+            }
+            emit();
+          }
+        }
+      },
+      close(ws) {
+        wsClients.delete(ws);
+        if (wsClients.size === 0 && remoteState) {
+          remoteState = {
+            ...remoteState,
+            connected: false,
+            claudeReady: false,
+            streaming: false,
+            updatedAt: new Date().toISOString(),
+          };
+        }
+        emit();
+      },
+    },
+    async fetch(req: Request, srv): Promise<Response | undefined> {
       const url = new URL(req.url);
       const origin = req.headers.get('origin');
 
@@ -226,12 +852,31 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
       const providedToken = extractToken(req, url);
       const authValid = safeTokenEquals(config.token, providedToken);
 
+      if (req.method === 'GET' && url.pathname === '/api/ws') {
+        if (!authValid) {
+          return jsonResponse(
+            { ok: false, error: 'Token inválido para WebSocket.' },
+            origin,
+            401,
+          );
+        }
+        const upgraded = srv.upgrade(req, {
+          data: {
+            origin,
+            connectedAt: new Date().toISOString(),
+          },
+        });
+        if (upgraded) return undefined;
+        return jsonResponse({ ok: false, error: 'No se pudo iniciar WebSocket.' }, origin, 400);
+      }
+
       if (req.method === 'GET' && url.pathname === '/api/health') {
         if (isExtensionOrigin(origin) || authValid) {
           lastExtensionSeenAt = new Date().toISOString();
           emit();
         }
 
+        const acpSnap = acpAgent.getSnapshot();
         const payload: HealthResponse = {
           ok: true,
           app: APP_NAME,
@@ -248,6 +893,11 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
           pendingCount: pendingMap.size,
           authValid,
           uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
+          acpAvailable: acpSnap.availablePresets.length > 0,
+          acpConnected: acpSnap.status !== 'disconnected' && acpSnap.status !== 'error',
+          acpAgentName: acpSnap.agentName || acpSnap.availablePresets[0] || null,
+          acpModel: acpSnap.currentModel || null,
+          acpPresets: acpSnap.availablePresets,
         };
         return jsonResponse(payload, origin, 200);
       }
@@ -297,6 +947,71 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
         );
       }
 
+      // Endpoint MCP (Streamable HTTP JSON-RPC 2.0)
+      if (url.pathname === '/mcp') {
+        if (!mcpEnabled) {
+          return jsonResponse(
+            {
+              jsonrpc: '2.0',
+              id: null,
+              error: {
+                code: -32000,
+                message: 'El servidor MCP está pausado en ClaudToMachine. Actívalo en la Opción 4 (Modo MCP).',
+              },
+            },
+            origin,
+            503,
+          );
+        }
+
+        if (mcpRequireAuth && !authValid) {
+          return jsonResponse(
+            {
+              jsonrpc: '2.0',
+              id: null,
+              error: {
+                code: -32001,
+                message: 'Token Bearer inválido o ausente para /mcp.',
+              },
+            },
+            origin,
+            401,
+          );
+        }
+
+        if (req.method !== 'POST') {
+          return jsonResponse(
+            {
+              ok: true,
+              protocol: 'MCP JSON-RPC 2.0',
+              endpoint: `http://${config.host}:${config.port}/mcp`,
+              hint: 'Envía solicitudes JSON-RPC 2.0 vía POST o usa "claudtomachine mcp" por stdio.',
+            },
+            origin,
+            200,
+          );
+        }
+
+        let body: unknown;
+        try {
+          body = await req.json();
+        } catch {
+          return jsonResponse(
+            { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'JSON inválido.' } },
+            origin,
+            400,
+          );
+        }
+
+        const transportHeader = req.headers.get('x-ctm-mcp-transport');
+        const transport = transportHeader === 'stdio' ? 'stdio' : 'http';
+        const rpcResponse = await handleMcpJsonRpcRequest(body, mcpBridge, transport);
+        if (rpcResponse === null) {
+          return new Response(null, { status: 202, headers: buildCorsHeaders(origin) });
+        }
+        return jsonResponse(rpcResponse, origin, 200);
+      }
+
       if (!authValid) {
         return jsonResponse(
           {
@@ -311,6 +1026,21 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
       lastExtensionSeenAt = new Date().toISOString();
       if (isExtensionOrigin(origin)) {
         pairedOrigin = origin;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/remote/state') {
+        let body: unknown;
+        try {
+          body = await req.json();
+        } catch {
+          return jsonResponse({ ok: false, error: 'Cuerpo JSON inválido.' }, origin, 400);
+        }
+        const parsed = sanitizeRemoteState(body);
+        if (!parsed) {
+          return jsonResponse({ ok: false, error: 'Estado remoto inválido.' }, origin, 400);
+        }
+        applyRemoteState(parsed);
+        return jsonResponse({ ok: true }, origin, 200);
       }
 
       if (req.method === 'POST' && url.pathname === '/api/config') {
@@ -347,6 +1077,75 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
         );
       }
 
+      if (req.method === 'GET' && url.pathname === '/api/agent/status') {
+        return jsonResponse({ ok: true, acp: acpAgent.getSnapshot() }, origin, 200);
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/agent/connect') {
+        let body: { preset?: string; customCommand?: string; cwd?: string } = {};
+        try {
+          body = (await req.json()) as { preset?: string; customCommand?: string; cwd?: string };
+        } catch {
+          body = {};
+        }
+        const res = await acpAgent.connect(body);
+        return jsonResponse({ ...res, acp: acpAgent.getSnapshot() }, origin, res.ok ? 200 : 500);
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/agent/disconnect') {
+        acpAgent.disconnect();
+        return jsonResponse({ ok: true, acp: acpAgent.getSnapshot() }, origin, 200);
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/agent/permission') {
+        let body: { optionId?: string; action?: string };
+        try {
+          body = (await req.json()) as { optionId?: string; action?: string };
+        } catch {
+          return jsonResponse({ ok: false, error: 'Cuerpo JSON inválido.' }, origin, 400);
+        }
+        const choice = body.optionId || body.action || '';
+        const ok = choice ? acpAgent.respondPermission(choice) : false;
+        return jsonResponse({ ok, acp: acpAgent.getSnapshot() }, origin, ok ? 200 : 400);
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/agent/cancel') {
+        acpAgent.cancelActiveTask('Cancelado vía API local.');
+        return jsonResponse({ ok: true, acp: acpAgent.getSnapshot() }, origin, 200);
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/agent/delegate') {
+        let body: {
+          prompt?: string;
+          source?: string;
+          maxToolCalls?: number;
+          stallTimeoutMs?: number;
+        };
+        try {
+          body = (await req.json()) as {
+            prompt?: string;
+            source?: string;
+            maxToolCalls?: number;
+            stallTimeoutMs?: number;
+          };
+        } catch {
+          return jsonResponse({ ok: false, error: 'Cuerpo JSON inválido.' }, origin, 400);
+        }
+
+        const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+        if (!prompt) {
+          return jsonResponse({ ok: false, error: 'El campo "prompt" no puede estar vacío.' }, origin, 400);
+        }
+
+        const result = await acpAgent.delegateTask({
+          prompt,
+          source: typeof body.source === 'string' && body.source ? body.source : 'chrome-extension',
+          maxToolCalls: typeof body.maxToolCalls === 'number' ? body.maxToolCalls : undefined,
+          stallTimeoutMs: typeof body.stallTimeoutMs === 'number' ? body.stallTimeoutMs : undefined,
+        });
+        return jsonResponse(result, origin, result.ok ? 200 : 200);
+      }
+
       if (req.method === 'POST' && url.pathname === '/api/execute') {
         let body: ExecuteRequest;
         try {
@@ -355,124 +1154,27 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
           return jsonResponse({ ok: false, error: 'Cuerpo JSON inválido.' }, origin, 400);
         }
 
-        const command = typeof body.command === 'string' ? body.command.trim() : '';
-        if (!command) {
-          return jsonResponse(
-            { ok: false, error: 'El campo "command" no puede estar vacío.' },
-            origin,
-            400,
-          );
-        }
-
-        const targetCwd =
-          typeof body.cwd === 'string' && body.cwd.trim().length > 0
-            ? resolve(config.cwd, body.cwd.trim())
-            : config.cwd;
-
-        if (!existsSync(targetCwd) || !statSync(targetCwd).isDirectory()) {
-          return jsonResponse(
-            { ok: false, error: `El directorio de trabajo no existe: ${targetCwd}` },
-            origin,
-            400,
-          );
-        }
-
-        const jobId = `job_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
-        const job: CommandJob = {
-          id: jobId,
-          command,
-          cwd: targetCwd,
-          source: typeof body.source === 'string' && body.source ? body.source : 'chrome-extension',
-          status: autoApprove ? 'running' : 'pending_approval',
-          createdAt: new Date().toISOString(),
-        };
-
-        pushHistory(job);
-
-        if (!autoApprove) {
-          const decision = await waitForApproval(job);
-          if (!decision.approved) {
-            job.status = 'rejected';
-            job.finishedAt = new Date().toISOString();
-            job.error = decision.reason ?? 'Comando rechazado.';
-            pushHistory(job);
-
-            const rejectedPayload: ExecuteResponse = {
-              id: job.id,
-              ok: false,
-              rejected: true,
-              error: job.error,
-              command: job.command,
-              cwd: job.cwd,
-              shell: shellInfo.label,
-              exitCode: -1,
-              stdout: '',
-              stderr: job.error,
-              timedOut: false,
-              truncated: false,
-              durationMs: 0,
-              formattedForClaude: `Comando rechazado por el usuario:\n\`\`\`text\n${job.command}\n\`\`\``,
-              timestamp: job.finishedAt,
-            };
-            return jsonResponse(rejectedPayload, origin, 403);
-          }
-        }
-
-        job.status = 'running';
-        pushHistory(job);
-
-        try {
-          const result = await executeCommand(command, {
-            cwd: targetCwd,
-            timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : config.timeoutMs,
-          });
-
-          totalExecuted += 1;
-          job.status = result.exitCode === 0 && !result.timedOut ? 'completed' : 'failed';
-          job.finishedAt = new Date().toISOString();
-          job.exitCode = result.exitCode;
-          job.durationMs = result.durationMs;
-          job.stdout = result.stdout;
-          job.stderr = result.stderr;
-          job.timedOut = result.timedOut;
-          job.formattedForClaude = result.formattedForClaude;
-          pushHistory(job);
-
-          const responsePayload: ExecuteResponse = {
-            ...result,
-            id: job.id,
-            ok: result.exitCode === 0 && !result.timedOut,
-            command: job.command,
-            timestamp: job.finishedAt,
-          };
-          return jsonResponse(responsePayload, origin, 200);
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          job.status = 'failed';
-          job.finishedAt = new Date().toISOString();
-          job.error = message;
-          pushHistory(job);
-
-          return jsonResponse(
-            {
-              id: job.id,
-              ok: false,
-              command: job.command,
-              error: message,
-              timestamp: job.finishedAt,
-            },
-            origin,
-            500,
-          );
-        }
+        const { status, payload } = await executeManagedCommand(body);
+        return jsonResponse(payload, origin, status);
       }
 
       return jsonResponse({ ok: false, error: `Ruta no encontrada: ${url.pathname}` }, origin, 404);
     },
   });
 
+  ensureAcpSubscription();
+
+  writeActiveSession({
+    host: config.host,
+    port: config.port,
+    token: config.token,
+    cwd: config.cwd,
+    pid: process.pid,
+  });
+
   return {
     server,
+    acp: acpAgent,
     getSnapshot,
     subscribe(listener) {
       listeners.add(listener);
@@ -491,12 +1193,50 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
       history.length = 0;
       emit();
     },
+    sendRemoteMessage,
+    sendRemotePrompt,
+    sendRemoteDockAction,
+    requestRemoteSync,
+    clearRemoteOutgoing() {
+      pendingOutgoing.length = 0;
+      emit();
+    },
+    setMcpEnabled(enabled: boolean) {
+      mcpEnabled = Boolean(enabled);
+      emit();
+      return mcpEnabled;
+    },
+    toggleMcpEnabled() {
+      mcpEnabled = !mcpEnabled;
+      emit();
+      return mcpEnabled;
+    },
+    toggleMcpRequireAuth() {
+      mcpRequireAuth = !mcpRequireAuth;
+      emit();
+      return mcpRequireAuth;
+    },
+    clearMcpHistory() {
+      mcpEvents.length = 0;
+      mcpTasks.length = 0;
+      emit();
+    },
     stop() {
+      acpAgent.disconnect();
+      clearActiveSession(process.pid);
       for (const entry of pendingMap.values()) {
         clearTimeout(entry.timer);
         entry.resolveDecision(false, 'Servidor detenido por el usuario.');
       }
       pendingMap.clear();
+      for (const ws of Array.from(wsClients)) {
+        try {
+          ws.close();
+        } catch {
+          // Ignorar
+        }
+      }
+      wsClients.clear();
       server.stop(true);
     },
   };

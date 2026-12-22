@@ -9,6 +9,7 @@ import {
   openDirectoryInExplorer,
   printExtensionInstallGuide,
 } from './extension-installer.ts';
+import { runMcpStdioBridge } from './mcp.ts';
 import { createBridgeServer, generateSessionToken } from './server.ts';
 import { ClaudToMachineApp } from './tui.tsx';
 import {
@@ -18,6 +19,7 @@ import {
   DEFAULT_PORT,
   DEFAULT_TIMEOUT_MS,
   type ServerConfig,
+  type TuiMode,
 } from './types.ts';
 
 function printHelp(): void {
@@ -27,16 +29,19 @@ Puente local entre Chrome y tu terminal para ejecutar comandos de Claude.
 Uso:
   claudtomachine [opciones]
   claudtomachine install-extension [--dir <ruta>] [--open] [--no-copy]
+  claudtomachine mcp [--port <puerto>] [--token <secreto>]
 
 Comandos:
   (por defecto)          Inicia el servidor local y la interfaz interactiva (React Ink)
   install-extension      Extrae/actualiza la extensión de Chrome y muestra la guía paso a paso
+  mcp                    Inicia el puente MCP por stdio para conectar otras IAs (Cursor, Claude, OpenCode...)
 
 Opciones del servidor:
   -p, --port <puerto>    Puerto alto local en 127.0.0.1 (por defecto: ${DEFAULT_PORT})
   -t, --token <secreto>  Token de sesión fijo (por defecto se genera uno aleatorio)
   -c, --cwd <ruta>       Directorio inicial de ejecución (por defecto: directorio actual)
   -a, --auto             Ejecutar comandos automáticamente sin confirmación manual
+  -m, --mode <panel>     Panel inicial de la TUI: menu | install | logs | remote | mcp | agent (por defecto: menu)
       --strict-token     Desactivar auto-vinculación y exigir copiar el token a mano
       --headless         Ejecutar sin interfaz React Ink (ideal para scripts/pruebas)
       --timeout <ms>     Tiempo máximo por comando en ms (por defecto: ${DEFAULT_TIMEOUT_MS})
@@ -107,6 +112,7 @@ function parseArgs(argv: string[]): ServerConfig {
   let autoPair = true;
   let headless = false;
   let timeoutMs = DEFAULT_TIMEOUT_MS;
+  let initialMode: TuiMode = 'menu';
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -159,6 +165,23 @@ function parseArgs(argv: string[]): ServerConfig {
       case '--auto':
         autoApprove = true;
         break;
+      case '-m':
+      case '--mode': {
+        const raw = (argv[++i] ?? '').trim().toLowerCase();
+        if (
+          raw !== 'menu' &&
+          raw !== 'install' &&
+          raw !== 'logs' &&
+          raw !== 'remote' &&
+          raw !== 'mcp' &&
+          raw !== 'agent'
+        ) {
+          console.error('Error: --mode debe ser uno de: menu, install, logs, remote, mcp, agent.');
+          process.exit(2);
+        }
+        initialMode = raw;
+        break;
+      }
       case '--strict-token':
         autoPair = false;
         break;
@@ -191,13 +214,67 @@ function parseArgs(argv: string[]): ServerConfig {
     autoPair,
     timeoutMs,
     headless,
+    initialMode,
   };
+}
+
+async function runMcpCommand(argv: string[]): Promise<void> {
+  let port: number | undefined;
+  let token: string | undefined;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    switch (arg) {
+      case '-h':
+      case '--help':
+        console.log(`${APP_NAME} v${APP_VERSION} — Puente MCP por stdio
+
+Uso:
+  claudtomachine mcp [--port <puerto>] [--token <secreto>]
+
+Conecta cualquier cliente MCP (Antigravity, Claude Desktop, Cursor, OpenCode, VS Code)
+al servidor local activo de ClaudToMachine. Si se omiten --port y --token, detecta
+automáticamente la sesión local activa.
+`);
+        process.exit(0);
+      case '-p':
+      case '--port': {
+        const raw = argv[++i];
+        const parsed = Number.parseInt(raw ?? '', 10);
+        if (!Number.isInteger(parsed) || parsed < 1024 || parsed > 65535) {
+          console.error('Error: --port debe ser un puerto entero entre 1024 y 65535.');
+          process.exit(2);
+        }
+        port = parsed;
+        break;
+      }
+      case '-t':
+      case '--token': {
+        const raw = argv[++i];
+        if (!raw) {
+          console.error('Error: --token requiere un valor.');
+          process.exit(2);
+        }
+        token = raw.trim();
+        break;
+      }
+      default:
+        console.error(`Opción desconocida para mcp: ${arg}`);
+        process.exit(2);
+    }
+  }
+
+  await runMcpStdioBridge({ port, token });
 }
 
 async function main(): Promise<void> {
   const rawArgs = process.argv.slice(2);
   if (rawArgs[0] === 'install-extension' || rawArgs[0] === 'extension') {
     await runInstallExtensionCommand(rawArgs.slice(1));
+    process.exit(0);
+  }
+  if (rawArgs[0] === 'mcp') {
+    await runMcpCommand(rawArgs.slice(1));
     process.exit(0);
   }
 
@@ -252,7 +329,12 @@ async function main(): Promise<void> {
     return;
   }
 
-  render(React.createElement(ClaudToMachineApp, { controller }));
+  render(
+    React.createElement(ClaudToMachineApp, {
+      controller,
+      initialMode: config.initialMode ?? 'menu',
+    }),
+  );
 }
 
 void main();

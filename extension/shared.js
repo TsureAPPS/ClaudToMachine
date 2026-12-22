@@ -277,6 +277,22 @@
     return { res, data };
   }
 
+  async function delegateRequest(port, token, body) {
+    const res = await fetch(`${getBaseUrl(port)}/api/agent/delegate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({
+      ok: false,
+      error: `HTTP ${res.status}`,
+    }));
+    return { res, data };
+  }
+
   function isClaudeUrl(url) {
     return typeof url === 'string' && /^https:\/\/claude\.ai(\/|$)/i.test(url);
   }
@@ -324,13 +340,10 @@
     }
   }
 
-  function buildCtmProtocolPrompt(health) {
-    const isWin = health
-      ? health.platform === 'win32'
-      : /Windows/i.test(navigator.userAgent || '');
-    const isMac = health
-      ? health.platform === 'darwin'
-      : /Macintosh|Mac OS/i.test(navigator.userAgent || '');
+  function buildCtmProtocolPrompt(health, initialUserMessage = '') {
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+    const isWin = health ? health.platform === 'win32' : /Windows/i.test(ua);
+    const isMac = health ? health.platform === 'darwin' : /Macintosh|Mac OS/i.test(ua);
 
     const osLabel = isWin
       ? `Windows (${health?.arch || 'x64'})`
@@ -340,14 +353,22 @@
     const shellLabel = health?.shell || (isWin ? 'powershell.exe' : '/bin/bash');
     const codeLang = isWin ? 'powershell' : 'bash';
 
-    return [
+    const cwdLine = health?.cwd ? ` Directorio de trabajo actual: ${health.cwd}.` : '';
+    const hasAcp = !health || Boolean(health.acpAvailable || health.acpConnected);
+    const acpStatusLabel = health?.acpConnected
+      ? `${health.acpAgentName || 'agente ACP'}${health.acpModel ? ` (${health.acpModel})` : ''} — conectado`
+      : health?.acpAvailable
+        ? `${health.acpAgentName || (health.acpPresets || []).join(' / ') || 'agente ACP'} — disponible (auto-conexión al delegar)`
+        : 'agente local ACP (ej. OpenCode / Antigravity)';
+
+    const lines = [
       'Estás conectado a mi máquina mediante el puente local ClaudToMachine.',
-      `Entorno real de mi equipo: ${osLabel}, shell ${shellLabel}.`,
+      `Entorno real de mi equipo: ${osLabel}, shell ${shellLabel}.${cwdLine}`,
       '',
       'Reglas de trabajo:',
-      '1. NO digas que no puedes acceder a mi PC ni me pidas copiar/pegar comandos manualmente; mi extensión detecta tus bloques, ejecuta el comando y te devuelve la salida aquí.',
+      '1. NO digas que no puedes acceder a mi PC ni me pidas copiar/pegar comandos manualmente; mi extensión detecta tus bloques, ejecuta el comando o delega la tarea y te devuelve la salida aquí.',
       `2. Genera comandos SOLO para mi sistema y shell (${codeLang}). No incluyas versiones para otros sistemas operativos.`,
-      '3. Para comandos de SOLO LECTURA / diagnóstico usa exactamente esta estructura:',
+      '3. Para comandos rápidos de SOLO LECTURA / diagnóstico (git status, listar archivos, pruebas puntuales) usa exactamente esta estructura:',
       '',
       '[CTM:RUN]',
       'Motivo: <descripción breve en una línea>',
@@ -362,17 +383,50 @@
       '   - Si son consultas independientes, puedes emitir varios bloques [CTM:RUN] en el mismo mensaje; se ejecutarán en orden y recibirás todas las salidas juntas.',
       '   - No asumas que "cd" persiste entre bloques separados: usa rutas explícitas o "cd /ruta && comando" en el mismo bloque.',
       '6. Usa comandos no interactivos (sin paginadores ni prompts interactivos; usa flags como --no-pager, -y o head si la salida es larga).',
-      '7. Cuando recibas la respuesta con la salida ("Comando ejecutado..."), analízala directamente y continúa con el siguiente paso.',
-      '',
-      'Confirma brevemente en una frase que entendiste el protocolo (sin incluir un bloque [CTM:RUN] de ejemplo en tu confirmación) y espera mi siguiente instrucción.',
-    ].join('\n');
+      '7. Cuando recibas la respuesta con la salida ("Comando ejecutado..." o "Resultado del agente delegado..."), analízala directamente y continúa con el siguiente paso.',
+    ];
+
+    if (hasAcp) {
+      lines.push(
+        `8. Delegación a IA local por protocolo ACP (${acpStatusLabel}):`,
+        '   - Para tareas largas o pesadas de código (implementar funcionalidades, refactorizar múltiples archivos, explorar repositorios grandes o depurar errores complejos) y así ahorrar tokens en este chat, DELEGA al agente local usando exactamente:',
+        '',
+        '[CTM:DELEGATE]',
+        'Motivo: <descripción breve de la tarea>',
+        '<instrucción clara y autocontenida: objetivo, archivos/rutas relevantes, restricciones y qué verificar o resumir al terminar>',
+        '[/CTM:DELEGATE]',
+        '',
+        '   - Reglas de delegación:',
+        '     * NUNCA ejecutes `opencode`, `agy`, `gemini` ni otra IA de terminal dentro de `[CTM:RUN]`; usa siempre `[CTM:DELEGATE]`.',
+        '     * Si la delegación implica cambios arriesgados y quieres pedir aprobación antes de lanzarla, usa `[CTM:DELEGATE confirm]`.',
+        '     * El puente supervisa el agente por ACP (estado real, permisos interactivos, detección de ciclos infinitos y bloqueos) y te devolverá un resumen compacto al finalizar.',
+        '     * Si el resultado indica `loop_detected`, `stalled` o `cancelled`, revisa el diagnóstico y reformula una subtarea más concreta o resuelve ese paso puntual con `[CTM:RUN]`.',
+      );
+    }
+
+    const cleanInitial = typeof initialUserMessage === 'string' ? initialUserMessage.trim() : '';
+    if (cleanInitial) {
+      lines.push(
+        '',
+        '---',
+        'Primera instrucción del usuario (actúa directamente siguiendo el protocolo anterior, sin repetir las reglas):',
+        cleanInitial,
+      );
+    } else {
+      lines.push(
+        '',
+        'Confirma brevemente en una frase que entendiste el protocolo (sin incluir bloques [CTM:RUN] ni [CTM:DELEGATE] de ejemplo en tu confirmación) y espera mi siguiente instrucción.',
+      );
+    }
+
+    return lines.join('\n');
   }
 
   function formatClock(date = new Date()) {
     return date.toLocaleTimeString('es-ES', { hour12: false });
   }
 
-  window.CTM = {
+  globalThis.CTM = {
     STORAGE_KEY,
     DEFAULT_PORTS,
     DEFAULT_MAX_CHAIN_STEPS,
@@ -385,6 +439,7 @@
     detectAndPair,
     pushAutoApprove,
     executeRequest,
+    delegateRequest,
     isClaudeUrl,
     queryActiveTab,
     sendMessageToClaudeTab,

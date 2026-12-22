@@ -21,9 +21,21 @@
     'button[aria-label="Send message"]',
   ];
 
-  function waitFrame() {
+  function waitFrame(ms = 24) {
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+      return new Promise((resolve) => setTimeout(resolve, ms));
+    }
     return new Promise((resolve) => {
-      requestAnimationFrame(() => setTimeout(resolve, 16));
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(fallback);
+        resolve();
+      };
+      // Fallback por si la ventana se minimiza o pierde foco justo durante rAF
+      const fallback = setTimeout(finish, Math.max(ms, 60));
+      requestAnimationFrame(() => setTimeout(finish, 16));
     });
   }
 
@@ -64,7 +76,7 @@
     return Boolean(btn.disabled || btn.getAttribute('aria-disabled') === 'true');
   }
 
-  async function clickSendButton(maxWaitMs = 1200) {
+  async function clickSendButton(maxWaitMs = 2500) {
     const deadline = Date.now() + maxWaitMs;
     let btn = findSendButton();
 
@@ -73,7 +85,7 @@
       if (btn && !isButtonDisabled(btn)) {
         break;
       }
-      await waitFrame();
+      await waitFrame(40);
     }
 
     if (!btn) {
@@ -90,9 +102,13 @@
       };
     }
 
-    btn.focus();
+    try {
+      btn.focus({ preventScroll: true });
+    } catch {
+      btn.focus();
+    }
     btn.click();
-    await waitFrame();
+    await waitFrame(40);
 
     return {
       ok: true,
@@ -132,14 +148,27 @@
 
   async function clearEditor(editor) {
     selectAllInside(editor);
-    await waitFrame();
+    await waitFrame(24);
     try {
       document.execCommand('selectAll', false);
       document.execCommand('delete', false);
     } catch {
       // Fallback si execCommand no está disponible
     }
-    await waitFrame();
+    await waitFrame(24);
+
+    // En pestañas minimizadas/sin foco Chrome puede ignorar execCommand('delete'): limpiar vía DOM + InputEvent
+    if (getEditorText(editor).length > 0) {
+      editor.innerHTML = '<p><br></p>';
+      editor.dispatchEvent(
+        new InputEvent('input', {
+          bubbles: true,
+          cancelable: false,
+          inputType: 'deleteContentBackward',
+        }),
+      );
+      await waitFrame(24);
+    }
   }
 
   async function tryPasteInsert(editor, text) {
@@ -411,20 +440,169 @@
     };
   }
 
+  function extractCleanNodeText(node) {
+    if (!node) return '';
+    if (node.nodeType === Node.TEXT_NODE) {
+      return node.nodeValue || '';
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) {
+      return '';
+    }
+
+    const tag = node.tagName;
+    if (
+      tag === 'BUTTON' ||
+      tag === 'SVG' ||
+      tag === 'SCRIPT' ||
+      tag === 'STYLE' ||
+      tag === 'NOSCRIPT' ||
+      tag === 'TEMPLATE' ||
+      node.getAttribute('aria-hidden') === 'true' ||
+      node.getAttribute('role') === 'toolbar'
+    ) {
+      return '';
+    }
+
+    if (tag === 'BR') return '\n';
+
+    if (node.getAttribute('role') === 'group') {
+      const codeEl = node.querySelector('pre.code-block__code code') || node.querySelector('pre code');
+      if (codeEl) {
+        const lang = detectBlockLanguage(node, codeEl);
+        const { cleaned } = sanitizeCommandText(codeEl.textContent || '');
+        if (!cleaned) return '';
+        return `\n\`\`\`${lang === 'text' ? '' : lang}\n${cleaned}\n\`\`\`\n`;
+      }
+    }
+
+    if (tag === 'PRE') {
+      const codeEl = node.querySelector('code') || node;
+      const { cleaned } = sanitizeCommandText(codeEl.textContent || '');
+      if (!cleaned) return '';
+      return `\n\`\`\`\n${cleaned}\n\`\`\`\n`;
+    }
+
+    if (tag === 'CODE' && !node.closest('pre')) {
+      const inline = sanitizeCommandText(node.textContent || '').cleaned;
+      return inline ? `\`${inline}\`` : '';
+    }
+
+    let inner = '';
+    for (const child of node.childNodes) {
+      inner += extractCleanNodeText(child);
+    }
+
+    if (tag === 'LI') {
+      const trimmed = inner.trim();
+      return trimmed ? `\n• ${trimmed}` : '';
+    }
+
+    if (
+      tag === 'P' ||
+      tag === 'DIV' ||
+      tag === 'SECTION' ||
+      tag === 'ARTICLE' ||
+      tag === 'BLOCKQUOTE' ||
+      tag === 'UL' ||
+      tag === 'OL' ||
+      tag === 'TR' ||
+      /^H[1-6]$/.test(tag)
+    ) {
+      const trimmed = inner.trim();
+      return trimmed ? `\n${trimmed}\n` : '';
+    }
+
+    return inner;
+  }
+
+  function formatCleanText(raw) {
+    return sanitizeCommandText(raw)
+      .cleaned
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  function extractClaudeMessages(maxMessages = 20) {
+    const rawNodes = Array.from(
+      document.querySelectorAll(
+        'article[data-perf-row="human"], [data-testid="user-message"], div[data-testid="assistant-message"]',
+      ),
+    );
+
+    const nodeSet = new Set(rawNodes);
+    const topNodes = rawNodes.filter((el) => {
+      let p = el.parentElement;
+      while (p) {
+        if (nodeSet.has(p)) return false;
+        p = p.parentElement;
+      }
+      return true;
+    });
+
+    const messages = [];
+    topNodes.forEach((el, idx) => {
+      const isAssistant = el.matches('div[data-testid="assistant-message"]');
+      if (isAssistant) {
+        const turnKey = el.getAttribute('data-turn-key') || `assistant_${idx}`;
+        const isStreaming =
+          el.getAttribute('data-is-streaming') === 'true' ||
+          el.closest('article')?.getAttribute('data-perf-row-streaming') === 'true';
+        const proseRoot =
+          el.querySelector('.standard-markdown') || el.querySelector('[data-cds="Prose"]') || el;
+        const text = formatCleanText(extractCleanNodeText(proseRoot)).slice(0, 24_000);
+        if (!text && !isStreaming) return;
+        messages.push({
+          id: `a:${turnKey}`,
+          role: 'assistant',
+          text,
+          streaming: isStreaming,
+          turnKey,
+        });
+      } else {
+        const userBody = el.matches('[data-testid="user-message"]')
+          ? el
+          : el.querySelector('[data-testid="user-message"]') || el;
+        const text = formatCleanText(extractCleanNodeText(userBody)).slice(0, 6_000);
+        if (!text) return;
+        const turnWrapper = el.closest('[data-testid="transcript-row"]');
+        const rowIdx = turnWrapper?.getAttribute('data-index') ?? String(idx);
+        messages.push({
+          id: `h:${rowIdx}`,
+          role: 'human',
+          text,
+          streaming: false,
+        });
+      }
+    });
+
+    return messages.slice(-maxMessages);
+  }
+
+  function getClaudeConversationTitle() {
+    const raw = (document.title || '').replace(/\s*[-–|]\s*Claude\s*$/i, '').trim();
+    return raw || 'Chat de Claude';
+  }
+
   function extractClaudeCodeBlocks(scope = 'latest') {
     const chatColumn = document.querySelector('main[data-testid="chat-column"]');
-    const convId = chatColumn?.getAttribute('data-conv-id') || null;
+    const urlConvMatch = window.location.pathname.match(/^\/chat\/([^/?#]+)/i);
+    const convId = chatColumn?.getAttribute('data-conv-id') || (urlConvMatch ? urlConvMatch[1] : null);
+    const convTitle = getClaudeConversationTitle();
     const assistantNodes = Array.from(document.querySelectorAll('div[data-testid="assistant-message"]'));
     const humanMessageCount = document.querySelectorAll('article[data-perf-row="human"]').length;
+    const messages = extractClaudeMessages(20);
 
     if (assistantNodes.length === 0) {
       return {
         ok: true,
         convId,
+        convTitle,
         totalMessages: 0,
         humanMessageCount,
         streaming: false,
         blocks: [],
+        messages,
       };
     }
 
@@ -468,6 +646,7 @@
 
         blocks.push({
           id: `${turnKey}:${idx}`,
+          blockType: 'run',
           turnKey,
           turnIndex,
           isLastMessage,
@@ -497,6 +676,49 @@
       fallbackCodes.forEach((codeEl, idx) => {
         addBlock(codeEl.closest('[role="group"]') || codeEl.parentElement, codeEl, groupNodes.length + idx);
       });
+
+      // Bloques de delegación estructurada a agente ACP: [CTM:DELEGATE] ... [/CTM:DELEGATE]
+      const fullProseText = formatCleanText(extractCleanNodeText(proseRoot));
+      const delegateRegex = /\[CTM:DELEGATE([^\]]*)\]([\s\S]*?)(?:\[\/CTM:DELEGATE\]|$)/gi;
+      let delMatch;
+      let delIdx = 0;
+      while ((delMatch = delegateRegex.exec(fullProseText)) !== null) {
+        const attrs = delMatch[1] || '';
+        const rawInner = (delMatch[2] || '').trim();
+        const hasClosing = /\[\/CTM:DELEGATE\]$/i.test(delMatch[0]);
+        if (!rawInner && !isStreaming) continue;
+
+        let reason = '';
+        let promptText = rawInner;
+        const lines = rawInner.split('\n');
+        if (lines.length > 0 && /^motivo\s*:/i.test(lines[0].trim())) {
+          reason = lines[0].trim().replace(/^motivo\s*:\s*/i, '').trim();
+          promptText = lines.slice(1).join('\n').trim();
+        }
+        if (!promptText && !isStreaming) continue;
+
+        blocks.push({
+          id: `${turnKey}:delegate:${delIdx}`,
+          blockType: 'delegate',
+          turnKey,
+          turnIndex,
+          isLastMessage,
+          isStreaming: isStreaming || !hasClosing,
+          isProtocol: true,
+          requiresConfirmByTag: /\b(confirm|danger)\b/i.test(attrs),
+          reason: reason || 'Delegación a agente ACP local',
+          language: 'acp',
+          osFamily: 'other',
+          isShell: false,
+          highlight: null,
+          command: promptText || '...',
+          lineCount: (promptText || '').split('\n').length,
+          sanitized: false,
+          hadNbsp: false,
+          hadZeroWidth: false,
+        });
+        delIdx += 1;
+      }
     });
 
     // En modo "all", mostramos los más recientes primero
@@ -507,10 +729,12 @@
     return {
       ok: true,
       convId,
+      convTitle,
       totalMessages: assistantNodes.length,
       humanMessageCount,
       streaming: anyStreaming,
       blocks,
+      messages,
     };
   }
 
@@ -785,11 +1009,21 @@
     rightGroup.className = 'ctm-actions-group';
 
     const emitAction = (action) => {
-      chrome.runtime.sendMessage({
-        type: 'CTM_DOCK_ACTION',
-        action,
-        itemId: payload.itemId || null,
-      });
+      try {
+        if (!chrome?.runtime?.id) return;
+        chrome.runtime.sendMessage(
+          {
+            type: 'CTM_DOCK_ACTION',
+            action,
+            itemId: payload.itemId || null,
+          },
+          () => {
+            void chrome.runtime.lastError;
+          },
+        );
+      } catch {
+        // Contexto de extensión invalidado
+      }
     };
 
     if (kind === 'confirm') {
@@ -910,8 +1144,196 @@
     }
   }
 
+  // =========================================================================
+  // Observador en vivo hacia el Service Worker (funciona sin barra lateral)
+  // =========================================================================
+
+  let snapshotDebounceTimer = null;
+  let snapshotIntervalTimer = null;
+  let cliLinkIntervalTimer = null;
+  let snapshotObserver = null;
+  let lastSnapshotFingerprint = '';
+  let lastSnapshotPushAt = 0;
+
+  function buildSnapshotFingerprint(data, editorReady, url) {
+    const protocolBlocks = Array.isArray(data.blocks)
+      ? data.blocks
+          .filter((b) => b.isProtocol)
+          .map((b) => [
+            b.id,
+            b.turnKey,
+            b.isLastMessage ? 1 : 0,
+            b.isStreaming ? 1 : 0,
+            b.requiresConfirmByTag ? 1 : 0,
+            b.reason || '',
+            b.language || '',
+            b.command || '',
+          ])
+      : [];
+
+    const messages = Array.isArray(data.messages) ? data.messages : [];
+    const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
+    const msgSummary = {
+      count: messages.length,
+      lastId: lastMsg?.id || '',
+      lastStreaming: Boolean(lastMsg?.streaming),
+      lastLen: lastMsg?.text?.length || 0,
+      lastTail: lastMsg?.text ? lastMsg.text.slice(-96) : '',
+    };
+
+    return JSON.stringify({
+      url,
+      editorReady: Boolean(editorReady),
+      convId: data.convId || null,
+      convTitle: data.convTitle || '',
+      totalMessages: data.totalMessages || 0,
+      humanMessageCount: data.humanMessageCount || 0,
+      streaming: Boolean(data.streaming),
+      protocolBlocks,
+      msgSummary,
+    });
+  }
+
+  function stopSnapshotWatcher() {
+    if (snapshotDebounceTimer) {
+      clearTimeout(snapshotDebounceTimer);
+      snapshotDebounceTimer = null;
+    }
+    if (snapshotIntervalTimer) {
+      clearInterval(snapshotIntervalTimer);
+      snapshotIntervalTimer = null;
+    }
+    if (cliLinkIntervalTimer) {
+      clearInterval(cliLinkIntervalTimer);
+      cliLinkIntervalTimer = null;
+    }
+    if (snapshotObserver) {
+      snapshotObserver.disconnect();
+      snapshotObserver = null;
+    }
+  }
+
+  function pingBackgroundCliLink() {
+    if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.id) {
+      stopSnapshotWatcher();
+      return;
+    }
+    try {
+      chrome.runtime.sendMessage(
+        {
+          type: 'CTM_ENSURE_CLI_LINK',
+          url: window.location.href,
+          editorReady: Boolean(findClaudeEditor()),
+        },
+        () => {
+          void chrome.runtime.lastError;
+        },
+      );
+    } catch {
+      stopSnapshotWatcher();
+    }
+  }
+
+  function pushSnapshotToBackground(force = false) {
+    if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.id) {
+      stopSnapshotWatcher();
+      return;
+    }
+
+    if (currentDockPayload && !document.getElementById(DOCK_HOST_ID)) {
+      renderDockBanner(currentDockPayload);
+    }
+
+    const data = extractClaudeCodeBlocks('all');
+    const editorReady = Boolean(findClaudeEditor());
+    const url = window.location.href;
+    const fp = buildSnapshotFingerprint(data, editorReady, url);
+
+    if (!force && fp === lastSnapshotFingerprint) {
+      return;
+    }
+    lastSnapshotFingerprint = fp;
+    lastSnapshotPushAt = Date.now();
+
+    try {
+      chrome.runtime.sendMessage(
+        {
+          type: 'CTM_CLAUDE_SNAPSHOT',
+          url,
+          editorReady,
+          data,
+        },
+        () => {
+          void chrome.runtime.lastError;
+        },
+      );
+    } catch {
+      stopSnapshotWatcher();
+    }
+  }
+
+  function scheduleSnapshotPush(delayMs = 250) {
+    // En pestañas minimizadas o en segundo plano Chrome throttlea setTimeout: empujar de inmediato si pasaron >=200ms
+    if (typeof document !== 'undefined' && document.hidden && Date.now() - lastSnapshotPushAt >= 200) {
+      if (snapshotDebounceTimer) {
+        clearTimeout(snapshotDebounceTimer);
+        snapshotDebounceTimer = null;
+      }
+      pushSnapshotToBackground(false);
+      return;
+    }
+
+    if (snapshotDebounceTimer) clearTimeout(snapshotDebounceTimer);
+    snapshotDebounceTimer = setTimeout(() => {
+      snapshotDebounceTimer = null;
+      pushSnapshotToBackground(false);
+    }, delayMs);
+  }
+
+  function startSnapshotWatcher() {
+    stopSnapshotWatcher();
+
+    const root = document.body || document.documentElement;
+    if (root && typeof MutationObserver !== 'undefined') {
+      snapshotObserver = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          if (m.target && m.target.id === DOCK_HOST_ID) continue;
+          scheduleSnapshotPush(250);
+          return;
+        }
+      });
+      snapshotObserver.observe(root, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: [
+          'data-is-streaming',
+          'data-perf-row-streaming',
+          'data-conv-id',
+          'data-last-message',
+        ],
+      });
+    }
+
+    snapshotIntervalTimer = setInterval(() => {
+      pushSnapshotToBackground(false);
+    }, 1200);
+
+    cliLinkIntervalTimer = setInterval(() => {
+      pingBackgroundCliLink();
+    }, 3500);
+
+    setTimeout(() => {
+      pushSnapshotToBackground(true);
+      pingBackgroundCliLink();
+    }, 150);
+  }
+
   chrome.runtime.onMessage.addListener(handleMessage);
+  startSnapshotWatcher();
+
   window.__CTM_CLAUDE_CLEANUP__ = () => {
+    stopSnapshotWatcher();
     removeDockBanner();
     chrome.runtime.onMessage.removeListener(handleMessage);
   };

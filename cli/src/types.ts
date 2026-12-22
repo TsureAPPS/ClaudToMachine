@@ -6,6 +6,91 @@ export const DEFAULT_TIMEOUT_MS = 30_000;
 export const MAX_TIMEOUT_MS = 120_000;
 export const MAX_OUTPUT_BYTES = 64 * 1024;
 
+export type TuiMode = 'menu' | 'install' | 'logs' | 'remote' | 'mcp' | 'agent';
+
+export type AcpAgentStatus =
+  | 'disconnected'
+  | 'connecting'
+  | 'idle'
+  | 'running'
+  | 'waiting_permission'
+  | 'loop_detected'
+  | 'stalled'
+  | 'error';
+
+export interface AcpPermissionOption {
+  optionId: string;
+  name: string;
+  kind?: string;
+}
+
+export interface AcpPendingPermission {
+  requestId: string;
+  sessionId: string;
+  toolCallId: string;
+  title: string;
+  kind: string;
+  rawInputPreview: string;
+  options: AcpPermissionOption[];
+  createdAt: string;
+}
+
+export interface AcpToolTrace {
+  id: string;
+  title: string;
+  kind: string;
+  status: string;
+  startedAt: string;
+}
+
+export interface AcpTaskRecord {
+  id: string;
+  prompt: string;
+  source: string;
+  status: 'running' | 'completed' | 'loop_detected' | 'stalled' | 'cancelled' | 'failed';
+  createdAt: string;
+  finishedAt?: string;
+  durationMs?: number;
+  stopReason?: string;
+  toolCallsCount: number;
+  lastToolTitle?: string;
+  outputPreview: string;
+  diagnostic?: string;
+  usageTokens?: number;
+}
+
+export interface AcpModelOption {
+  value: string;
+  name: string;
+}
+
+export interface AcpAgentSnapshot {
+  status: AcpAgentStatus;
+  preset: string;
+  commandLabel: string;
+  availablePresets: string[];
+  agentName: string;
+  agentVersion: string;
+  sessionId: string | null;
+  cwd: string;
+  autoApprovePermissions: boolean;
+  maxToolCalls: number;
+  stallTimeoutMs: number;
+  currentModel: string | null;
+  availableModels: AcpModelOption[];
+  activeTaskId: string | null;
+  activePrompt: string;
+  activeToolTitle: string;
+  activeToolCount: number;
+  activeOutputPreview: string;
+  activeStartedAt: string | null;
+  lastActivityAt: string | null;
+  lastError: string | null;
+  pendingPermission: AcpPendingPermission | null;
+  recentTools: AcpToolTrace[];
+  tasks: AcpTaskRecord[];
+}
+
 export type JobStatus =
   | 'pending_approval'
   | 'running'
@@ -22,6 +107,7 @@ export interface ServerConfig {
   autoPair: boolean;
   timeoutMs: number;
   headless: boolean;
+  initialMode?: TuiMode;
 }
 
 export interface ExecuteRequest {
@@ -69,6 +155,66 @@ export interface CommandJob {
   error?: string;
 }
 
+export interface RemoteClaudeMessage {
+  id: string;
+  role: 'human' | 'assistant';
+  text: string;
+  streaming: boolean;
+  turnKey?: string;
+}
+
+export interface RemoteConfirmRequest {
+  itemId: string;
+  command: string;
+  reason: string;
+  confirmReason: string;
+}
+
+export interface RemoteClaudeState {
+  connected: boolean;
+  claudeReady: boolean;
+  convId: string | null;
+  convTitle: string;
+  url: string;
+  streaming: boolean;
+  messages: RemoteClaudeMessage[];
+  pendingConfirm: RemoteConfirmRequest | null;
+  chainPausedReason: string | null;
+  chainSteps: number;
+  maxChainSteps: number;
+  updatedAt: string;
+}
+
+export interface RemoteOutboxMessage {
+  id: string;
+  text: string;
+  status: 'sending' | 'sent' | 'failed';
+  error?: string;
+  createdAt: string;
+}
+
+export interface McpToolCallEvent {
+  id: string;
+  tool: string;
+  transport: 'http' | 'stdio';
+  summary: string;
+  status: 'running' | 'ok' | 'error';
+  createdAt: string;
+  durationMs?: number;
+  error?: string;
+}
+
+export interface McpTaskItem {
+  id: string;
+  title: string;
+  instructions: string;
+  command?: string;
+  status: 'queued' | 'running' | 'completed' | 'failed';
+  createdAt: string;
+  finishedAt?: string;
+  result?: string;
+}
+
 export interface HealthResponse {
   ok: boolean;
   app: string;
@@ -85,6 +231,11 @@ export interface HealthResponse {
   pendingCount: number;
   authValid: boolean;
   uptimeSeconds: number;
+  acpAvailable: boolean;
+  acpConnected: boolean;
+  acpAgentName: string | null;
+  acpModel: string | null;
+  acpPresets: string[];
 }
 
 export interface BridgeSnapshot {
@@ -100,4 +251,13 @@ export interface BridgeSnapshot {
   history: CommandJob[];
   lastExtensionSeenAt: string | null;
   totalExecuted: number;
+  remoteConnected: boolean;
+  remoteState: RemoteClaudeState | null;
+  pendingOutgoing: RemoteOutboxMessage[];
+  mcpEnabled: boolean;
+  mcpRequireAuth: boolean;
+  mcpEvents: McpToolCallEvent[];
+  mcpTasks: McpTaskItem[];
+  mcpCallCount: number;
+  acp: AcpAgentSnapshot;
 }

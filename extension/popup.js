@@ -240,6 +240,7 @@
     sendPromptBtn.disabled = true;
     setStatus('Enviando protocolo CTM a Claude...', 'warn');
     try {
+      await detectCli({ silent: true });
       const prompt = CTM.buildCtmProtocolPrompt(lastHealth);
       const res = await CTM.sendMessageToClaudeTab(activeClaudeTabId, {
         type: 'CLAUDE_INSERT_TEXT',
@@ -262,6 +263,7 @@
   });
 
   copyPromptBtn.addEventListener('click', async () => {
+    await detectCli({ silent: true });
     const ok = await CTM.copyText(CTM.buildCtmProtocolPrompt(lastHealth));
     setStatus(ok ? 'Prompt CTM copiado ✓' : 'No se pudo copiar.', ok ? 'ok' : 'warn');
   });
