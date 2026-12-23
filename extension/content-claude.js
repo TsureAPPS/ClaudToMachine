@@ -523,6 +523,102 @@
       .trim();
   }
 
+  function getAssistantProseRoots(msgEl) {
+    if (!msgEl) return [];
+    const allProse = Array.from(msgEl.querySelectorAll('.standard-markdown, [data-cds="Prose"]'));
+    if (allProse.length === 0) return [msgEl];
+
+    const rootSet = new Set(allProse);
+    const topLevel = allProse.filter((node) => {
+      let p = node.parentElement;
+      while (p && p !== msgEl) {
+        if (rootSet.has(p)) return false;
+        p = p.parentElement;
+      }
+      if (
+        node.closest(
+          '[data-testid*="thinking"], [data-testid*="thought"], [data-testid*="search-results"]',
+        )
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    return topLevel.length > 0 ? topLevel : [msgEl];
+  }
+
+  function extractAssistantMessageText(msgEl) {
+    const roots = getAssistantProseRoots(msgEl);
+    const parts = roots.map((r) => formatCleanText(extractCleanNodeText(r))).filter(Boolean);
+    return parts.join('\n\n').slice(0, 24_000);
+  }
+
+  function estimateTextTokenStats(text) {
+    const str = typeof text === 'string' ? text : '';
+    const chars = str.length;
+    if (chars === 0) return { tokens: 0, chars: 0, words: 0, divisor: 4 };
+    const words = str.trim() ? str.trim().split(/\s+/).length : 0;
+    const denseMatches = str.match(/[áéíóúüñÁÉÍÓÚÜÑ¿¡{}<>[\]`=;/\\]/g);
+    const denseRatio = denseMatches ? denseMatches.length / chars : 0;
+    // Margen prudente para español, código o HTML (~3.2 chars/token) vs texto plano (~3.8)
+    const divisor = denseRatio >= 0.025 ? 3.2 : 3.8;
+    return {
+      tokens: Math.ceil(chars / divisor),
+      chars,
+      words,
+      divisor,
+    };
+  }
+
+  function computeConversationUsageStats(allMessages) {
+    const BASE_SYSTEM_TOKENS = 1200;
+    let runningContextTokens = allMessages.length > 0 ? BASE_SYSTEM_TOKENS : 0;
+    let cumulativeTokens = 0;
+    let totalChars = 0;
+    let totalWords = 0;
+    let humanTurns = 0;
+    let assistantTurns = 0;
+    let divisorSum = 0;
+    let divisorCount = 0;
+
+    for (const msg of allMessages) {
+      const st = estimateTextTokenStats(msg.text || '');
+      totalChars += st.chars;
+      totalWords += st.words;
+      if (st.chars > 0) {
+        divisorSum += st.divisor;
+        divisorCount += 1;
+      }
+
+      if (msg.role === 'human') {
+        humanTurns += 1;
+        runningContextTokens += st.tokens;
+      } else {
+        assistantTurns += 1;
+        // En cada respuesta Claude re-lee toda la conversación previa + genera su salida
+        cumulativeTokens += runningContextTokens + st.tokens;
+        runningContextTokens += st.tokens;
+      }
+    }
+
+    // Si el último mensaje es humano y aún no respondió Claude, el acumulado al menos incluye el contexto actual
+    if (assistantTurns === 0 && humanTurns > 0) {
+      cumulativeTokens = runningContextTokens;
+    }
+
+    return {
+      totalMessages: allMessages.length,
+      humanTurns,
+      assistantTurns,
+      totalChars,
+      totalWords,
+      contextTokens: runningContextTokens,
+      cumulativeTokens,
+      avgDivisor: divisorCount > 0 ? Number((divisorSum / divisorCount).toFixed(1)) : 3.5,
+    };
+  }
+
   function extractClaudeMessages(maxMessages = 20) {
     const rawNodes = Array.from(
       document.querySelectorAll(
@@ -548,9 +644,7 @@
         const isStreaming =
           el.getAttribute('data-is-streaming') === 'true' ||
           el.closest('article')?.getAttribute('data-perf-row-streaming') === 'true';
-        const proseRoot =
-          el.querySelector('.standard-markdown') || el.querySelector('[data-cds="Prose"]') || el;
-        const text = formatCleanText(extractCleanNodeText(proseRoot)).slice(0, 24_000);
+        const text = extractAssistantMessageText(el);
         if (!text && !isStreaming) return;
         messages.push({
           id: `a:${turnKey}`,
@@ -576,7 +670,10 @@
       }
     });
 
-    return messages.slice(-maxMessages);
+    return {
+      recent: messages.slice(-maxMessages),
+      usageStats: computeConversationUsageStats(messages),
+    };
   }
 
   function getClaudeConversationTitle() {
@@ -586,18 +683,32 @@
 
   function extractClaudeCodeBlocks(scope = 'latest') {
     const chatColumn = document.querySelector('main[data-testid="chat-column"]');
+    const domConvId = chatColumn?.getAttribute('data-conv-id') || null;
     const urlConvMatch = window.location.pathname.match(/^\/chat\/([^/?#]+)/i);
-    const convId = chatColumn?.getAttribute('data-conv-id') || (urlConvMatch ? urlConvMatch[1] : null);
+    const urlConvId = urlConvMatch ? urlConvMatch[1] : null;
+    const convId = domConvId || urlConvId;
+    const transitioning = Boolean(domConvId && urlConvId && domConvId !== urlConvId);
     const convTitle = getClaudeConversationTitle();
     const assistantNodes = Array.from(document.querySelectorAll('div[data-testid="assistant-message"]'));
     const humanMessageCount = document.querySelectorAll('article[data-perf-row="human"]').length;
-    const messages = extractClaudeMessages(20);
+    const extractedMsgs = extractClaudeMessages(20);
+    const messages = extractedMsgs.recent;
+    const usageStats = extractedMsgs.usageStats;
+    const lastMessageRole = messages.length > 0 ? messages[messages.length - 1].role : null;
 
     if (assistantNodes.length === 0) {
+      const currentModelInfo = readCurrentModelFromDom();
       return {
         ok: true,
         convId,
+        domConvId,
+        urlConvId,
+        transitioning,
         convTitle,
+        currentModel: currentModelInfo.label || null,
+        currentEffort: currentModelInfo.effort || null,
+        lastMessageRole,
+        usageStats,
         totalMessages: 0,
         humanMessageCount,
         streaming: false,
@@ -625,8 +736,10 @@
         turnWrapper?.getAttribute('data-last-message') === 'true' ||
         msgEl === assistantNodes[assistantNodes.length - 1];
 
-      const proseRoot = msgEl.querySelector('.standard-markdown') || msgEl.querySelector('[data-cds="Prose"]') || msgEl;
-      const groupNodes = Array.from(proseRoot.querySelectorAll('[data-not-prose] [role="group"]'));
+      const proseRoots = getAssistantProseRoots(msgEl);
+      const groupNodes = proseRoots.flatMap((root) =>
+        Array.from(root.querySelectorAll('[data-not-prose] [role="group"]')),
+      );
       const seenCodes = new Set();
 
       const addBlock = (groupEl, codeEl, idx) => {
@@ -672,13 +785,13 @@
       });
 
       // Fallback si algún bloque <pre><code> no tuviera [data-not-prose] [role="group"]
-      const fallbackCodes = Array.from(proseRoot.querySelectorAll('pre code'));
+      const fallbackCodes = proseRoots.flatMap((root) => Array.from(root.querySelectorAll('pre code')));
       fallbackCodes.forEach((codeEl, idx) => {
         addBlock(codeEl.closest('[role="group"]') || codeEl.parentElement, codeEl, groupNodes.length + idx);
       });
 
       // Bloques de delegación estructurada a agente ACP: [CTM:DELEGATE] ... [/CTM:DELEGATE]
-      const fullProseText = formatCleanText(extractCleanNodeText(proseRoot));
+      const fullProseText = extractAssistantMessageText(msgEl);
       const delegateRegex = /\[CTM:DELEGATE([^\]]*)\]([\s\S]*?)(?:\[\/CTM:DELEGATE\]|$)/gi;
       let delMatch;
       let delIdx = 0;
@@ -761,6 +874,76 @@
         });
         skillIdx += 1;
       }
+
+      // Bloques de inspección de otras pestañas del navegador: [CTM:TAB] ... [/CTM:TAB]
+      const tabRegex = /\[CTM:TAB([^\]]*)\]([\s\S]*?)(?:\[\/CTM:TAB\]|$)/gi;
+      let tabMatch;
+      let tabIdx = 0;
+      while ((tabMatch = tabRegex.exec(fullProseText)) !== null) {
+        const attrs = tabMatch[1] || '';
+        const rawInner = (tabMatch[2] || '').trim();
+        const hasClosing = /\[\/CTM:TAB\]$/i.test(tabMatch[0]);
+        if (!rawInner && !isStreaming) continue;
+
+        blocks.push({
+          id: `${turnKey}:tab:${tabIdx}`,
+          blockType: 'tab',
+          turnKey,
+          turnIndex,
+          isLastMessage,
+          isStreaming: isStreaming || !hasClosing,
+          isProtocol: true,
+          requiresConfirmByTag: /\b(confirm|danger)\b/i.test(attrs),
+          reason: /^list\b/i.test(rawInner)
+            ? 'Listar pestañas abiertas en Chrome'
+            : 'Leer HTML de pestaña del navegador',
+          language: 'tab',
+          osFamily: 'other',
+          isShell: false,
+          highlight: null,
+          command: rawInner || 'read',
+          lineCount: (rawInner || 'read').split('\n').length,
+          sanitized: false,
+          hadNbsp: false,
+          hadZeroWidth: false,
+        });
+        tabIdx += 1;
+      }
+
+      // Bloques de puntero visual rojo en otra pestaña: [CTM:POINT] ... [/CTM:POINT]
+      const pointRegex = /\[CTM:POINT([^\]]*)\]([\s\S]*?)(?:\[\/CTM:POINT\]|$)/gi;
+      let pointMatch;
+      let pointIdx = 0;
+      while ((pointMatch = pointRegex.exec(fullProseText)) !== null) {
+        const rawInner = (pointMatch[2] || '').trim();
+        const hasClosing = /\[\/CTM:POINT\]$/i.test(pointMatch[0]);
+        if (!rawInner && !isStreaming) continue;
+
+        const labelMatch = rawInner.match(/^\s*label\s*:\s*(.+)$/im);
+        blocks.push({
+          id: `${turnKey}:point:${pointIdx}`,
+          blockType: 'point',
+          turnKey,
+          turnIndex,
+          isLastMessage,
+          isStreaming: isStreaming || !hasClosing,
+          isProtocol: true,
+          requiresConfirmByTag: false,
+          reason: labelMatch?.[1]?.trim()
+            ? `Señalar: ${labelMatch[1].trim()}`
+            : 'Señalar punto rojo en pestaña',
+          language: 'point',
+          osFamily: 'other',
+          isShell: false,
+          highlight: null,
+          command: rawInner || '...',
+          lineCount: (rawInner || '').split('\n').length,
+          sanitized: false,
+          hadNbsp: false,
+          hadZeroWidth: false,
+        });
+        pointIdx += 1;
+      }
     });
 
     // En modo "all", mostramos los más recientes primero
@@ -773,9 +956,14 @@
     return {
       ok: true,
       convId,
+      domConvId,
+      urlConvId,
+      transitioning,
       convTitle,
       currentModel: currentModelInfo.label || null,
       currentEffort: currentModelInfo.effort || null,
+      lastMessageRole,
+      usageStats,
       totalMessages: assistantNodes.length,
       humanMessageCount,
       streaming: anyStreaming,
@@ -1414,7 +1602,176 @@
   }
 
   const DOCK_HOST_ID = 'ctm-claude-dock-host';
+  const USAGE_BAR_HOST_ID = 'ctm-usage-bar-host';
   let currentDockPayload = null;
+  let lastUsageBarRenderKey = '';
+
+  function formatCompactTokWeb(n) {
+    if (!Number.isFinite(n) || n <= 0) return '0';
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+    if (n >= 10_000) return `${(n / 1_000).toFixed(1)}k`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(2)}k`;
+    return String(Math.round(n));
+  }
+
+  function renderNativeUsageBar(data) {
+    const anchor = findComposerAnchor();
+    if (!anchor || !anchor.before || !anchor.parent) return;
+
+    const stats = data?.usageStats || {
+      totalMessages: 0,
+      humanTurns: 0,
+      assistantTurns: 0,
+      totalChars: 0,
+      totalWords: 0,
+      contextTokens: 0,
+      cumulativeTokens: 0,
+      avgDivisor: 3.5,
+    };
+
+    const rawModel = data?.currentModel || 'Claude';
+    const rawEffort = data?.currentEffort || '';
+    const effText = `${rawEffort} ${rawModel}`.toLowerCase();
+    let effortLabel = rawEffort || 'Medio';
+    let effortMult = 1.0;
+    if (/\b(m[aá]x|m[aá]ximo)\b/.test(effText)) {
+      effortLabel = 'Máx';
+      effortMult = 4.0;
+    } else if (/\b(extra|xhigh)\b/.test(effText)) {
+      effortLabel = 'Extra';
+      effortMult = 2.2;
+    } else if (/\b(alto|high)\b/.test(effText)) {
+      effortLabel = 'Alto';
+      effortMult = 1.5;
+    } else if (/\b(bajo|low)\b/.test(effText)) {
+      effortLabel = 'Bajo';
+      effortMult = 0.8;
+    }
+
+    const modelLower = rawModel.toLowerCase();
+    const modelWeight = /haiku/.test(modelLower)
+      ? 0.3
+      : /opus|fable/.test(modelLower)
+        ? 3.0
+        : 1.0;
+
+    const contextLimit = 200_000;
+    const contextPct = Math.min(100, (stats.contextTokens / contextLimit) * 100);
+    const weightedTokens = Math.round(stats.cumulativeTokens * modelWeight * effortMult);
+    const isLight = detectClaudeTheme() === 'light';
+
+    const renderKey = `${isLight ? 'L' : 'D'}|${stats.contextTokens}|${stats.cumulativeTokens}|${stats.totalMessages}|${rawModel}|${effortLabel}`;
+    let host = document.getElementById(USAGE_BAR_HOST_ID);
+    const alreadyMountedRight =
+      host && host.parentElement === anchor.parent && anchor.before.nextSibling === host;
+    if (alreadyMountedRight && renderKey === lastUsageBarRenderKey) {
+      return;
+    }
+    lastUsageBarRenderKey = renderKey;
+
+    if (!host) {
+      host = document.createElement('div');
+      host.id = USAGE_BAR_HOST_ID;
+      host.style.cssText =
+        'display:block;width:100%;max-width:var(--transcript-width,48rem);margin:4px auto 0 auto;padding:0 12px;box-sizing:border-box;position:relative;z-index:10;';
+    }
+
+    if (host.parentElement !== anchor.parent || anchor.before.nextSibling !== host) {
+      anchor.parent.insertBefore(host, anchor.before.nextSibling);
+    }
+
+    const shadow = host.shadowRoot || host.attachShadow({ mode: 'open' });
+    const barColor =
+      contextPct >= 65
+        ? '#ef4444'
+        : contextPct >= 30 || effortMult >= 4
+          ? '#eab308'
+          : isLight
+            ? '#0f766e'
+            : '#34d399';
+    const trackBg = isLight ? 'rgba(31, 30, 27, 0.1)' : 'rgba(255, 255, 255, 0.1)';
+    const textMuted = isLight ? '#6b675e' : '#9c988e';
+    const textStrong = isLight ? '#2c2a26' : '#dedbd2';
+    const warnColor = isLight ? '#b45309' : '#facc15';
+    const pillBg = isLight ? 'rgba(31, 30, 27, 0.05)' : 'rgba(255, 255, 255, 0.06)';
+
+    const tooltip = [
+      `Estimado local sobre texto visible (${stats.humanTurns} tú / ${stats.assistantTurns} Claude)`,
+      `Palabras: ${stats.totalWords.toLocaleString('es-ES')} · Caracteres: ${stats.totalChars.toLocaleString('es-ES')} (÷${stats.avgDivisor})`,
+      `Contexto: ~${stats.contextTokens.toLocaleString('es-ES')} / 200,000 tokens (${contextPct.toFixed(1)}%)`,
+      `Acumulado (re-lectura por turno): ~${stats.cumulativeTokens.toLocaleString('es-ES')} tokens · Peso equiv. (${rawModel}): ~${weightedTokens.toLocaleString('es-ES')}`,
+      'Nota: no incluye razonamiento oculto ni cuota exacta de tu cuenta.',
+    ].join('\n');
+
+    shadow.innerHTML = `
+      <style>
+        :host {
+          all: initial;
+          display: block;
+          font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        }
+        * { box-sizing: border-box; }
+        .ctm-u-row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          font-size: 11px;
+          line-height: 1.4;
+          color: ${textMuted};
+          user-select: none;
+          padding: 2px 2px 4px 2px;
+        }
+        .ctm-u-left, .ctm-u-right {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          min-width: 0;
+          flex-wrap: wrap;
+        }
+        .ctm-u-track {
+          width: 72px;
+          height: 4px;
+          border-radius: 999px;
+          background: ${trackBg};
+          overflow: hidden;
+          flex-shrink: 0;
+        }
+        .ctm-u-fill {
+          height: 100%;
+          width: ${Math.max(stats.totalMessages > 0 ? 2 : 0, Math.min(100, Number(contextPct.toFixed(1))))}%;
+          background: ${barColor};
+          border-radius: 999px;
+          transition: width 0.25s ease, background-color 0.25s ease;
+        }
+        .ctm-u-strong {
+          color: ${textStrong};
+          font-weight: 500;
+          font-variant-numeric: tabular-nums;
+        }
+        .ctm-u-pill {
+          padding: 1px 6px;
+          border-radius: 999px;
+          background: ${pillBg};
+          color: ${effortMult >= 2.2 ? warnColor : textMuted};
+          font-weight: ${effortMult >= 2.2 ? '600' : '500'};
+          font-variant-numeric: tabular-nums;
+        }
+      </style>
+      <div class="ctm-u-row" title="${tooltip.replace(/"/g, '&quot;')}">
+        <div class="ctm-u-left">
+          <div class="ctm-u-track"><div class="ctm-u-fill"></div></div>
+          <span>Ctx <span class="ctm-u-strong">~${formatCompactTokWeb(stats.contextTokens)}</span> / 200k (${contextPct.toFixed(1)}%)</span>
+        </div>
+        <div class="ctm-u-right">
+          <span>Acum <span class="ctm-u-strong">~${formatCompactTokWeb(stats.cumulativeTokens)}</span></span>
+          <span>·</span>
+          <span>Próx <span class="ctm-u-strong">~${formatCompactTokWeb(stats.contextTokens)}</span></span>
+          <span class="ctm-u-pill">${effortMult >= 4 ? '⚠ ' : ''}${effortLabel} ${effortMult}×</span>
+        </div>
+      </div>
+    `;
+  }
 
   function detectClaudeTheme() {
     const root = document.querySelector('.cds-root[data-mode]') || document.querySelector('[data-mode]');
@@ -1951,6 +2308,7 @@
     }
 
     const data = extractClaudeCodeBlocks('all');
+    renderNativeUsageBar(data);
     const editorReady = Boolean(findClaudeEditor());
     const url = window.location.href;
     const fp = buildSnapshotFingerprint(data, editorReady, url);
@@ -2003,7 +2361,15 @@
     if (root && typeof MutationObserver !== 'undefined') {
       snapshotObserver = new MutationObserver((mutations) => {
         for (const m of mutations) {
-          if (m.target && m.target.id === DOCK_HOST_ID) continue;
+          if (
+            m.target &&
+            (m.target.id === DOCK_HOST_ID ||
+              m.target.id === USAGE_BAR_HOST_ID ||
+              (typeof m.target.closest === 'function' &&
+                (m.target.closest(`#${DOCK_HOST_ID}`) || m.target.closest(`#${USAGE_BAR_HOST_ID}`))))
+          ) {
+            continue;
+          }
           scheduleSnapshotPush(250);
           return;
         }

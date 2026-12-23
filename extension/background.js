@@ -23,8 +23,12 @@ let lastHealth = null;
 let cliStatusKind = 'idle';
 let cliStatusText = 'CLI...';
 
+const MAX_TRACKED_CONVS = 25;
+const CONV_SWITCH_HYDRATION_GRACE_MS = 2200;
+
 let activeClaudeTabId = null;
 let tabStates = {}; // Record<string, TabState>
+let knownBlocksByConv = {}; // Record<convKey, string[]> — memoria persistente por chat para no re-ejecutar bloques al volver
 let feedItems = [];
 let batchesById = {}; // Record<string, Batch>
 
@@ -52,6 +56,7 @@ const tabConversations = new Map(); // tabId -> { convTitle, currentModel, curre
 const CLIENT_ID_STORAGE_KEY = 'ctm_client_id_v1';
 let extensionClientId = '';
 let cliPinnedTabId = null;
+let lastInspectedBrowserTabId = null;
 let knownClaudeTabs = []; // Array<{ tabId, windowId, title, url, active }>
 
 // WebSocket hacia la CLI local (modo Remote Web bidireccional)
@@ -111,13 +116,21 @@ function serializeRuntimeState() {
       seededBlockIds: trimArrayTail(st.seededBlockIds, MAX_TRACKED_BLOCK_IDS),
       handledBlockIds: trimArrayTail(st.handledBlockIds, MAX_TRACKED_BLOCK_IDS),
       awaitingInitialHydration: Boolean(st.awaitingInitialHydration),
+      convSwitchedAt: st.convSwitchedAt || 0,
       lastSeenAt: st.lastSeenAt || Date.now(),
     };
+  }
+
+  const trimmedKnownConvs = {};
+  const convKeys = Object.keys(knownBlocksByConv).slice(-MAX_TRACKED_CONVS);
+  for (const ck of convKeys) {
+    trimmedKnownConvs[ck] = trimArrayTail(knownBlocksByConv[ck], MAX_TRACKED_BLOCK_IDS);
   }
 
   return {
     activeClaudeTabId,
     tabStates: serializedTabs,
+    knownBlocksByConv: trimmedKnownConvs,
     feedItems: feedItems.slice(0, MAX_FEED_ITEMS),
     batchesById,
     chainSteps,
@@ -162,6 +175,10 @@ async function restoreSessionState() {
 
     activeClaudeTabId = typeof saved.activeClaudeTabId === 'number' ? saved.activeClaudeTabId : null;
     tabStates = saved.tabStates && typeof saved.tabStates === 'object' ? saved.tabStates : {};
+    knownBlocksByConv =
+      saved.knownBlocksByConv && typeof saved.knownBlocksByConv === 'object'
+        ? saved.knownBlocksByConv
+        : {};
     feedItems = Array.isArray(saved.feedItems) ? saved.feedItems.slice(0, MAX_FEED_ITEMS) : [];
     batchesById = saved.batchesById && typeof saved.batchesById === 'object' ? saved.batchesById : {};
     chainSteps = Number.isFinite(saved.chainSteps) ? saved.chainSteps : 0;
@@ -245,10 +262,123 @@ function getTabState(tabId) {
       seededBlockIds: [],
       handledBlockIds: [],
       awaitingInitialHydration: false,
+      convSwitchedAt: 0,
       lastSeenAt: Date.now(),
     };
   }
   return tabStates[key];
+}
+
+function rememberBlockForConv(convKey, blockId) {
+  if (!convKey || !blockId) return;
+  if (!Array.isArray(knownBlocksByConv[convKey])) {
+    const keys = Object.keys(knownBlocksByConv);
+    if (keys.length >= MAX_TRACKED_CONVS) {
+      delete knownBlocksByConv[keys[0]];
+    }
+    knownBlocksByConv[convKey] = [];
+  }
+  const list = knownBlocksByConv[convKey];
+  if (!list.includes(blockId)) {
+    list.push(blockId);
+    if (list.length > MAX_TRACKED_BLOCK_IDS) {
+      knownBlocksByConv[convKey] = list.slice(-MAX_TRACKED_BLOCK_IDS);
+    }
+  }
+}
+
+function isBlockKnownForConv(convKey, blockId) {
+  if (!convKey || !blockId) return false;
+  const list = knownBlocksByConv[convKey];
+  return Array.isArray(list) && list.includes(blockId);
+}
+
+function isBatchStillOnActiveConversation(batch) {
+  if (!batch) return false;
+  const st = typeof batch.tabId === 'number' ? tabStates[String(batch.tabId)] : null;
+  if (!st) return false;
+  if (batch.convKey && st.currentConvKey && batch.convKey !== st.currentConvKey) {
+    return false;
+  }
+  return true;
+}
+
+async function verifyTabMatchesConvKey(tabId, expectedConvKey) {
+  if (typeof tabId !== 'number') return false;
+  const st = tabStates[String(tabId)];
+  if (!st) return false;
+  if (expectedConvKey && st.currentConvKey && st.currentConvKey !== expectedConvKey) {
+    return false;
+  }
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab || !CTM.isClaudeUrl(tab.url)) return false;
+    if (expectedConvKey && !String(expectedConvKey).startsWith('tab:')) {
+      const m = String(tab.url || '').match(/\/chat\/([^/?#]+)/i);
+      const urlConvId = m ? m[1] : null;
+      if (urlConvId && urlConvId !== expectedConvKey) {
+        return false;
+      }
+      if (!urlConvId && /\/new(?:[/?#]|$)/i.test(String(tab.url || ''))) {
+        return false;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+function abortBatchesForTab(tabId, oldConvKey, reason = 'Cambiaste de conversación.') {
+  if (typeof tabId !== 'number') return;
+
+  // 1) Detener el lote activo si pertenece a esta pestaña/conversación anterior
+  const active = getBatch(activeBatchId);
+  if (active && active.tabId === tabId && (!oldConvKey || active.convKey === oldConvKey)) {
+    active.stopped = true;
+    cancelRemainingInBatch(active, 0, reason);
+  }
+
+  // 2) Purgar lotes en cola de esta pestaña/conversación anterior
+  for (let i = batchQueue.length - 1; i >= 0; i -= 1) {
+    const b = getBatch(batchQueue[i]);
+    if (b && b.tabId === tabId && (!oldConvKey || b.convKey === oldConvKey)) {
+      b.stopped = true;
+      cancelRemainingInBatch(b, 0, reason);
+      batchQueue.splice(i, 1);
+    }
+  }
+
+  // 3) Purgar lotes pausados de esta pestaña/conversación anterior
+  for (let i = pausedBatchIds.length - 1; i >= 0; i -= 1) {
+    const b = getBatch(pausedBatchIds[i]);
+    if (b && b.tabId === tabId && (!oldConvKey || b.convKey === oldConvKey)) {
+      b.stopped = true;
+      cancelRemainingInBatch(b, 0, reason);
+      pausedBatchIds.splice(i, 1);
+    }
+  }
+
+  // 4) Cancelar items pendientes/confirmación/streaming que pertenecían al chat anterior
+  for (const item of feedItems) {
+    if (item.tabId === tabId && (!oldConvKey || item.convKey === oldConvKey)) {
+      if (item.status === 'confirm' || item.status === 'pending' || item.status === 'streaming') {
+        item.status = 'cancelled';
+        item.cancelReason = reason;
+      }
+    }
+  }
+
+  if (chainPausedReason === 'confirm' || chainPausedReason === 'limit') {
+    const anyActiveConfirm = feedItems.some((item) => {
+      if (item.status !== 'confirm') return false;
+      const st = tabStates[String(item.tabId)];
+      return Boolean(st && item.convKey === st.currentConvKey);
+    });
+    if (!anyActiveConfirm && chainPausedReason === 'confirm') {
+      chainPausedReason = null;
+    }
+  }
 }
 
 function getBatch(batchId) {
@@ -273,6 +403,7 @@ function createBatch({ tabId, convKey, turnKey, triggeredAutomatically = false, 
     triggeredAutomatically: Boolean(triggeredAutomatically),
     countedInChain: Boolean(countedInChain),
     stopped: false,
+    sending: false,
     sentCombined: false,
     pausedForConfirm: false,
     combinedMessage: '',
@@ -704,7 +835,12 @@ function buildClaudeTabsSummary() {
 function buildRemoteClaudePayload() {
   const st = getPrimaryClaudeTabState();
   const conv = st ? tabConversations.get(st.tabId) : null;
-  const confirmItem = feedItems.find((item) => item.status === 'confirm') || null;
+  const confirmItem =
+    feedItems.find(
+      (item) =>
+        item.status === 'confirm' &&
+        (!st || (item.tabId === st.tabId && item.convKey === st.currentConvKey)),
+    ) || null;
   const tabs = buildClaudeTabsSummary();
 
   return {
@@ -718,6 +854,7 @@ function buildRemoteClaudePayload() {
     convTitle: conv?.convTitle || 'Chat de Claude',
     currentModel: conv?.currentModel || null,
     currentEffort: conv?.currentEffort || null,
+    usageStats: conv?.usageStats || null,
     url: st?.url || '',
     streaming: Boolean(st && st.streaming),
     messages: Array.isArray(conv?.messages) ? conv.messages : [],
@@ -817,9 +954,17 @@ function closeCliWebSocket() {
 }
 
 async function handleDockActionPayload(action, itemId = null) {
+  const primary = getPrimaryClaudeTabState();
+  const matchesCurrentConv = (item) => {
+    if (!item || item.status !== 'confirm') return false;
+    const st = typeof item.tabId === 'number' ? tabStates[String(item.tabId)] : primary;
+    if (!st) return false;
+    return !item.convKey || !st.currentConvKey || item.convKey === st.currentConvKey;
+  };
+
   const confirmItem =
-    (itemId ? feedItems.find((i) => i.id === itemId && i.status === 'confirm') : null) ||
-    feedItems.find((i) => i.status === 'confirm');
+    (itemId ? feedItems.find((i) => i.id === itemId && matchesCurrentConv(i)) : null) ||
+    feedItems.find((i) => matchesCurrentConv(i));
 
   switch (action) {
     case 'approve':
@@ -1009,8 +1154,12 @@ async function handleCliWsMessage(rawText) {
     const nextEnabled = Boolean(msg.enabled);
     cliSessionAutoApprove = nextEnabled;
     if (nextEnabled) {
-      // Aprobar inmediatamente cualquier item pendiente en confirmación en Chrome
-      const pendingConfirms = feedItems.filter((item) => item.status === 'confirm');
+      // Aprobar SOLO items en confirmación que sigan perteneciendo al chat activo de su pestaña
+      const pendingConfirms = feedItems.filter((item) => {
+        if (item.status !== 'confirm') return false;
+        const st = tabStates[String(item.tabId)];
+        return Boolean(st && item.convKey === st.currentConvKey);
+      });
       for (const item of pendingConfirms) {
         approveConfirmItem(item);
       }
@@ -1289,7 +1438,11 @@ function syncAllDockBanners() {
   if (!config) return;
 
   const maxSteps = config.maxChainSteps;
-  const confirmItem = feedItems.find((item) => item.status === 'confirm');
+  const confirmItem = feedItems.find((item) => {
+    if (item.status !== 'confirm') return false;
+    const st = tabStates[String(item.tabId)];
+    return Boolean(st && item.convKey === st.currentConvKey);
+  });
 
   let targetTabId = null;
   let payload = null;
@@ -1419,16 +1572,25 @@ function createOrUpdateItemFromBlock(
       ? 'delegate'
       : block.blockType === 'skill'
         ? 'skill'
-        : 'run';
+        : block.blockType === 'tab'
+          ? 'tab'
+          : block.blockType === 'point'
+            ? 'point'
+            : 'run';
   const sensitivity =
-    blockType === 'skill'
+    blockType === 'skill' || blockType === 'point'
       ? { needsConfirm: false, reason: '' }
-      : blockType === 'delegate'
+      : blockType === 'tab'
         ? {
             needsConfirm: Boolean(block.requiresConfirmByTag),
-            reason: block.requiresConfirmByTag ? 'Marcado [CTM:DELEGATE confirm] por Claude' : '',
+            reason: block.requiresConfirmByTag ? 'Marcado [CTM:TAB confirm] por Claude' : '',
           }
-        : CTM.detectSensitiveCommand(block.command, Boolean(block.requiresConfirmByTag));
+        : blockType === 'delegate'
+          ? {
+              needsConfirm: Boolean(block.requiresConfirmByTag),
+              reason: block.requiresConfirmByTag ? 'Marcado [CTM:DELEGATE confirm] por Claude' : '',
+            }
+          : CTM.detectSensitiveCommand(block.command, Boolean(block.requiresConfirmByTag));
   let item = findFeedItemByBlock(block.id, convKey);
 
   if (!item) {
@@ -1495,12 +1657,26 @@ function enqueueBatch(batchId) {
   void processBatchQueue();
 }
 
-async function sendBatchResultToClaude(batch, autoSend = true) {
+async function sendBatchResultToClaude(batch, autoSend = true, { forceManual = false } = {}) {
   if (!batch) return false;
+  // Idempotencia: evita dobles envíos o re-inyecciones al pulsar botones repetidamente
+  if (batch.sending) return false;
+  if (!forceManual && (batch.sentCombined || batch.stopped)) return false;
+
+  // Protección anti-contaminación entre chats: verifica que la pestaña siga en la misma conversación
+  const sameConv = await verifyTabMatchesConvKey(batch.tabId, batch.convKey);
+  if (!sameConv) {
+    batch.stopped = true;
+    emitStatus('Envío cancelado: cambiaste de conversación en Claude', 'warn');
+    broadcastState();
+    return false;
+  }
+
   const items = getBatchItems(batch);
   const message = buildBatchMessageForClaude(batch);
   if (!message) return false;
 
+  batch.sending = true;
   batch.combinedMessage = message;
   items.forEach((item) => {
     if (item.status === 'done' || item.status === 'error' || item.status === 'rejected') {
@@ -1509,39 +1685,870 @@ async function sendBatchResultToClaude(batch, autoSend = true) {
   });
   broadcastState();
 
-  const res = await writeTextToClaude(message, {
-    tabId: batch.tabId,
-    mode: 'append',
-    autoSend,
-  });
-
-  if (res && res.ok) {
-    const nextState = autoSend && res.sent ? 'sent' : 'pasted';
-    batch.sentCombined = nextState === 'sent';
-    items.forEach((item) => {
-      if (item.status === 'done' || item.status === 'error' || item.status === 'rejected') {
-        item.sentState = autoSend && res.sendError ? 'failed' : nextState;
-      }
+  try {
+    const res = await writeTextToClaude(message, {
+      tabId: batch.tabId,
+      mode: 'replace',
+      autoSend,
     });
 
-    if (autoSend && res.sendError) {
-      emitStatus(`No se pudo pulsar Enviar: ${res.sendError}`, 'warn');
-    } else if (nextState === 'sent') {
-      waitingForClaudeReply = true;
-      emitStatus('Respuesta enviada ✓', 'ok');
-    } else {
-      emitStatus('Respuesta pegada ✓', 'ok');
+    if (res && res.ok) {
+      const nextState = autoSend && res.sent ? 'sent' : 'pasted';
+      batch.sentCombined = true;
+      items.forEach((item) => {
+        if (item.status === 'done' || item.status === 'error' || item.status === 'rejected') {
+          item.sentState = autoSend && res.sendError ? 'failed' : nextState;
+        }
+      });
+
+      if (autoSend && res.sendError) {
+        emitStatus(`No se pudo pulsar Enviar: ${res.sendError}`, 'warn');
+      } else if (nextState === 'sent') {
+        waitingForClaudeReply = true;
+        emitStatus('Respuesta enviada ✓', 'ok');
+      } else {
+        emitStatus('Respuesta pegada ✓', 'ok');
+      }
+      broadcastState();
+      return true;
     }
+
+    items.forEach((item) => {
+      if (item.sentState === 'sending') item.sentState = 'failed';
+    });
+    emitStatus(res?.error || 'Error al enviar a Claude', 'err');
     broadcastState();
-    return true;
+    return false;
+  } finally {
+    batch.sending = false;
+  }
+}
+
+// ===========================================================================
+// Inspección de otras pestañas ([CTM:TAB]) y puntero guía rojo ([CTM:POINT])
+// ===========================================================================
+
+function parseStructuredTagParams(rawText) {
+  const text = String(rawText || '').trim();
+  const out = {};
+  if (!text) return out;
+
+  // 1) Soporte JSON directo si Claude lo emite así
+  if (text.startsWith('{') && text.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          out[String(k).toLowerCase()] = v == null ? '' : String(v).trim();
+        }
+        return out;
+      }
+    } catch {
+      // Continuar con parser de líneas
+    }
   }
 
-  items.forEach((item) => {
-    if (item.sentState === 'sending') item.sentState = 'failed';
-  });
-  emitStatus(res?.error || 'Error al enviar a Claude', 'err');
-  broadcastState();
-  return false;
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  for (const line of lines) {
+    if (/^list$/i.test(line)) {
+      out.action = 'list';
+      continue;
+    }
+    if (/^read$/i.test(line)) {
+      out.action = 'read';
+      continue;
+    }
+    const kv = line.match(/^([a-zA-Z_-]+)\s*[:=]\s*(.*)$/);
+    if (kv) {
+      const key = kv[1].toLowerCase();
+      const val = kv[2].trim().replace(/^["'`]|["'`]$/g, '');
+      out[key] = val;
+      continue;
+    }
+    // Soporte línea compacta tipo: read tabId=12 selector=main
+    if (/^(list|read)\s+/i.test(line)) {
+      out.action = line.split(/\s+/)[0].toLowerCase();
+      const pairRe = /([a-zA-Z_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s]+))/g;
+      let m;
+      while ((m = pairRe.exec(line)) !== null) {
+        out[m[1].toLowerCase()] = (m[2] ?? m[3] ?? m[4] ?? '').trim();
+      }
+    }
+  }
+  return out;
+}
+
+function isInspectableWebUrl(url) {
+  return typeof url === 'string' && /^https?:\/\//i.test(url);
+}
+
+async function resolveExternalBrowserTab({ tabId = null, match = '', preferLastInspected = false } = {}) {
+  if (!chrome?.tabs?.query) return { ok: false, error: 'API chrome.tabs no disponible.' };
+  const allTabs = await chrome.tabs.query({});
+  const webTabs = allTabs.filter((t) => typeof t.id === 'number' && isInspectableWebUrl(t.url));
+
+  if (webTabs.length === 0) {
+    return { ok: false, error: 'No hay pestañas web (http/https) abiertas en Chrome.' };
+  }
+
+  // 1) Por tabId explícito
+  if (typeof tabId === 'number' && Number.isFinite(tabId)) {
+    const exact = webTabs.find((t) => t.id === tabId);
+    if (exact) return { ok: true, tab: exact, allTabs: webTabs };
+    return { ok: false, error: `No se encontró una pestaña web abierta con tabId=${tabId}.` };
+  }
+
+  // 2) Por coincidencia en título o URL
+  const q = String(match || '').trim().toLowerCase();
+  if (q) {
+    const nonClaudeMatch = webTabs.find(
+      (t) =>
+        !CTM.isClaudeUrl(t.url) &&
+        ((t.title || '').toLowerCase().includes(q) || (t.url || '').toLowerCase().includes(q)),
+    );
+    if (nonClaudeMatch) return { ok: true, tab: nonClaudeMatch, allTabs: webTabs };
+    const anyMatch = webTabs.find(
+      (t) => (t.title || '').toLowerCase().includes(q) || (t.url || '').toLowerCase().includes(q),
+    );
+    if (anyMatch) return { ok: true, tab: anyMatch, allTabs: webTabs };
+    return { ok: false, error: `Ninguna pestaña abierta coincide con "${match}".` };
+  }
+
+  const nonClaudeTabs = webTabs.filter((t) => !CTM.isClaudeUrl(t.url));
+  if (nonClaudeTabs.length === 0) {
+    return {
+      ok: false,
+      error: 'Solo hay pestañas de claude.ai abiertas. Abre otra página web en Chrome para inspeccionarla.',
+    };
+  }
+
+  // 3) Última pestaña inspeccionada si sigue abierta
+  if (preferLastInspected && typeof lastInspectedBrowserTabId === 'number') {
+    const prev = nonClaudeTabs.find((t) => t.id === lastInspectedBrowserTabId);
+    if (prev) return { ok: true, tab: prev, allTabs: webTabs };
+  }
+
+  // 4) Pestaña activa distinta de Claude (o la más recientemente visitada)
+  const activeNonClaude = nonClaudeTabs
+    .filter((t) => t.active)
+    .sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+  if (activeNonClaude[0]) {
+    return { ok: true, tab: activeNonClaude[0], allTabs: webTabs };
+  }
+
+  const recent = [...nonClaudeTabs].sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+  return { ok: true, tab: recent[0], allTabs: webTabs };
+}
+
+// Función autocontenida inyectada en la pestaña destino para leer HTML limpio + elementos interactivos
+function pageExtractTabHtmlSnapshot(options) {
+  const opts = options || {};
+  const selector = typeof opts.selector === 'string' ? opts.selector.trim() : '';
+  const maxHtmlChars = typeof opts.maxHtmlChars === 'number' ? opts.maxHtmlChars : 14000;
+  const maxElements = typeof opts.maxElements === 'number' ? opts.maxElements : 60;
+
+  const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+
+  function cssEscapeSafe(val) {
+    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') return CSS.escape(val);
+    return String(val).replace(/([^\w-])/g, '\\$1');
+  }
+
+  function buildUniqueSelector(el) {
+    if (!el || el.nodeType !== 1) return '';
+    if (el.id) {
+      const idSel = `#${cssEscapeSafe(el.id)}`;
+      try {
+        if (document.querySelectorAll(idSel).length === 1) return idSel;
+      } catch {
+        // Ignorar
+      }
+    }
+    const testId = el.getAttribute('data-testid') || el.getAttribute('data-test-id');
+    if (testId) {
+      const sel = `[data-testid="${testId.replace(/"/g, '\\"')}"]`;
+      try {
+        if (document.querySelectorAll(sel).length === 1) return sel;
+      } catch {
+        // Ignorar
+      }
+    }
+    const aria = el.getAttribute('aria-label');
+    if (aria && aria.length <= 60) {
+      const tag = el.tagName.toLowerCase();
+      const sel = `${tag}[aria-label="${aria.replace(/"/g, '\\"')}"]`;
+      try {
+        if (document.querySelectorAll(sel).length === 1) return sel;
+      } catch {
+        // Ignorar
+      }
+    }
+    const nameAttr = el.getAttribute('name');
+    if (nameAttr && nameAttr.length <= 50) {
+      const tag = el.tagName.toLowerCase();
+      const sel = `${tag}[name="${nameAttr.replace(/"/g, '\\"')}"]`;
+      try {
+        if (document.querySelectorAll(sel).length === 1) return sel;
+      } catch {
+        // Ignorar
+      }
+    }
+
+    const parts = [];
+    let curr = el;
+    let depth = 0;
+    while (curr && curr.nodeType === 1 && depth < 5) {
+      const tag = curr.tagName.toLowerCase();
+      if (tag === 'html' || tag === 'body') break;
+      if (curr.id) {
+        parts.unshift(`#${cssEscapeSafe(curr.id)}`);
+        break;
+      }
+      let nth = 1;
+      let sib = curr.previousElementSibling;
+      while (sib) {
+        if (sib.tagName === curr.tagName) nth += 1;
+        sib = sib.previousElementSibling;
+      }
+      parts.unshift(`${tag}:nth-of-type(${nth})`);
+      const candidate = parts.join(' > ');
+      try {
+        if (document.querySelectorAll(candidate).length === 1) return candidate;
+      } catch {
+        // Ignorar
+      }
+      curr = curr.parentElement;
+      depth += 1;
+    }
+    return parts.join(' > ') || el.tagName.toLowerCase();
+  }
+
+  let rootEl = null;
+  if (selector) {
+    try {
+      rootEl = document.querySelector(selector);
+    } catch {
+      return { ok: false, error: `Selector CSS inválido: ${selector}` };
+    }
+    if (!rootEl) {
+      return { ok: false, error: `No se encontró ningún elemento con selector "${selector}".` };
+    }
+  } else {
+    rootEl = document.body || document.documentElement;
+  }
+
+  // 1) Índice de elementos interactivos visibles con selector y coordenadas
+  const interactiveSelector =
+    'button, a[href], input, textarea, select, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="menuitemradio"], [contenteditable="true"], summary';
+  const rawInteractives = Array.from(rootEl.querySelectorAll(interactiveSelector));
+  const elements = [];
+
+  for (const el of rawInteractives) {
+    if (elements.length >= maxElements) break;
+    if (el.closest('#ctm-red-pointer-host')) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 4 || rect.height < 4) continue;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
+
+    const label = (
+      el.getAttribute('aria-label') ||
+      el.getAttribute('title') ||
+      el.getAttribute('placeholder') ||
+      el.innerText ||
+      el.textContent ||
+      el.getAttribute('value') ||
+      ''
+    )
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80);
+
+    const cx = Math.round(rect.left + rect.width / 2);
+    const cy = Math.round(rect.top + rect.height / 2);
+    const inViewport = rect.bottom >= 0 && rect.top <= vh && rect.right >= 0 && rect.left <= vw;
+
+    elements.push({
+      tag: el.tagName.toLowerCase(),
+      type: el.getAttribute('type') || el.getAttribute('role') || '',
+      label,
+      selector: buildUniqueSelector(el),
+      x: cx,
+      y: cy,
+      w: Math.round(rect.width),
+      h: Math.round(rect.height),
+      inViewport,
+    });
+  }
+
+  // 2) Clonar y limpiar HTML para eliminar scripts/styles/svg pesados y atributos ruidosos
+  const clone = rootEl.cloneNode(true);
+  if (clone.nodeType === 1) {
+    clone
+      .querySelectorAll('script, style, noscript, template, link[rel="stylesheet"], #ctm-red-pointer-host')
+      .forEach((n) => n.remove());
+    clone.querySelectorAll('svg').forEach((svg) => {
+      svg.innerHTML = '';
+    });
+    const walker = document.createTreeWalker(clone, NodeFilter.SHOW_COMMENT);
+    const comments = [];
+    while (walker.nextNode()) comments.push(walker.currentNode);
+    comments.forEach((c) => c.parentNode?.removeChild(c));
+
+    const keepAttrs = new Set([
+      'id',
+      'class',
+      'role',
+      'type',
+      'name',
+      'href',
+      'aria-label',
+      'aria-expanded',
+      'aria-selected',
+      'aria-checked',
+      'placeholder',
+      'title',
+      'data-testid',
+      'data-test-id',
+      'disabled',
+      'value',
+    ]);
+    clone.querySelectorAll('*').forEach((node) => {
+      for (const attr of Array.from(node.attributes)) {
+        const name = attr.name.toLowerCase();
+        if (!keepAttrs.has(name)) {
+          node.removeAttribute(attr.name);
+        } else if (name === 'href' && /^data:/i.test(attr.value)) {
+          node.setAttribute('href', '[data-url]');
+        } else if (name === 'class' && attr.value.length > 80) {
+          node.setAttribute('class', attr.value.split(/\s+/).slice(0, 4).join(' '));
+        }
+      }
+    });
+  }
+
+  const rawHtml = (clone.outerHTML || '').replace(/\s{2,}/g, ' ').replace(/>\s+</g, '>\n<').trim();
+  const truncated = rawHtml.length > maxHtmlChars;
+  const html = truncated ? `${rawHtml.slice(0, maxHtmlChars)}\n<!-- ... HTML truncado ... -->` : rawHtml;
+
+  return {
+    ok: true,
+    title: document.title || '',
+    url: window.location.href,
+    viewport: { width: vw, height: vh, scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY) },
+    elements,
+    html,
+    truncated,
+  };
+}
+
+// Función autocontenida inyectada en la pestaña destino para dibujar el puntito rojo pulsante
+async function pageDrawRedPointerOverlay(options) {
+  const opts = options || {};
+  const selector = typeof opts.selector === 'string' ? opts.selector.trim() : '';
+  const textQuery = typeof opts.text === 'string' ? opts.text.trim() : '';
+  const label = typeof opts.label === 'string' ? opts.label.trim() : '';
+  const durationSec = Math.max(3, Math.min(60, Number(opts.durationSec) || 12));
+
+  const HOST_ID = 'ctm-red-pointer-host';
+  const prev = document.getElementById(HOST_ID);
+  if (prev) prev.remove();
+  if (typeof window.__ctmPointerCleanup === 'function') {
+    try {
+      window.__ctmPointerCleanup();
+    } catch {
+      // Ignorar
+    }
+  }
+
+  function parseCoord(raw, maxDim) {
+    if (raw === undefined || raw === null || raw === '') return null;
+    const str = String(raw).trim();
+    if (str.endsWith('%')) {
+      const pct = Number.parseFloat(str.slice(0, -1));
+      if (Number.isFinite(pct)) return Math.round((pct / 100) * maxDim);
+      return null;
+    }
+    const num = Number.parseFloat(str);
+    if (Number.isFinite(num)) return Math.round(num);
+    return null;
+  }
+
+  function isVisibleEl(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) return false;
+    const st = window.getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+  }
+
+  let targetEl = null;
+
+  // 1) Buscar por selector CSS
+  if (selector) {
+    try {
+      const found = document.querySelector(selector);
+      if (found && isVisibleEl(found)) targetEl = found;
+    } catch {
+      // Selector inválido -> probar fallback
+    }
+  }
+
+  // 2) Fallback por texto visible aproximado
+  if (!targetEl && textQuery) {
+    const norm = (s) =>
+      String(s || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/\s+/g, ' ')
+        .trim();
+    const q = norm(textQuery);
+    const candidates = Array.from(
+      document.querySelectorAll(
+        'button, a, [role="button"], [role="link"], [role="tab"], [role="menuitem"], label, input, summary, h1, h2, h3, h4, span, div',
+      ),
+    ).filter(isVisibleEl);
+
+    const getLabelText = (el) =>
+      norm(
+        el.getAttribute('aria-label') ||
+          el.getAttribute('title') ||
+          el.getAttribute('placeholder') ||
+          el.innerText ||
+          el.textContent ||
+          '',
+      );
+
+    targetEl =
+      candidates.find((el) => getLabelText(el) === q) ||
+      candidates.find((el) => {
+        const t = getLabelText(el);
+        return t.length > 0 && t.length <= 120 && t.includes(q);
+      }) ||
+      null;
+  }
+
+  if (targetEl) {
+    try {
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+      await new Promise((r) => setTimeout(r, 240));
+    } catch {
+      // Ignorar
+    }
+  }
+
+  const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 720;
+
+  let cx = null;
+  let cy = null;
+  let boxRect = null;
+  let mode = 'coords';
+
+  if (targetEl && isVisibleEl(targetEl)) {
+    const r = targetEl.getBoundingClientRect();
+    boxRect = { left: r.left, top: r.top, width: r.width, height: r.height };
+    cx = Math.round(r.left + r.width / 2);
+    cy = Math.round(r.top + r.height / 2);
+    mode = 'element';
+  } else {
+    cx = parseCoord(opts.x, vw);
+    cy = parseCoord(opts.y, vh);
+    if (cx === null || cy === null) {
+      return {
+        ok: false,
+        error:
+          'No se encontró el elemento indicado y tampoco se proporcionaron coordenadas x/y válidas.',
+      };
+    }
+    cx = Math.max(12, Math.min(vw - 12, cx));
+    cy = Math.max(12, Math.min(vh - 12, cy));
+  }
+
+  const host = document.createElement('div');
+  host.id = HOST_ID;
+  host.style.cssText =
+    'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:visible;';
+  const shadow = host.attachShadow({ mode: 'open' });
+
+  shadow.innerHTML = `
+    <style>
+      @keyframes ctmPulseRing {
+        0% { transform: translate(-50%, -50%) scale(0.6); opacity: 0.95; }
+        70% { transform: translate(-50%, -50%) scale(2.8); opacity: 0; }
+        100% { transform: translate(-50%, -50%) scale(2.8); opacity: 0; }
+      }
+      @keyframes ctmDotBeat {
+        0%, 100% { transform: translate(-50%, -50%) scale(1); }
+        50% { transform: translate(-50%, -50%) scale(1.18); }
+      }
+      .ctm-root {
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        transition: opacity 0.35s ease;
+      }
+      .ctm-box {
+        position: fixed;
+        border: 2px solid #ef4444;
+        border-radius: 8px;
+        box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.22), 0 0 18px rgba(239, 68, 68, 0.45);
+        background: rgba(239, 68, 68, 0.08);
+        pointer-events: none;
+        display: none;
+      }
+      .ctm-ring, .ctm-ring2 {
+        position: fixed;
+        width: 24px;
+        height: 24px;
+        border-radius: 9999px;
+        border: 3px solid #ef4444;
+        box-sizing: border-box;
+        pointer-events: none;
+        animation: ctmPulseRing 1.5s cubic-bezier(0.2, 0.7, 0.3, 1) infinite;
+      }
+      .ctm-ring2 {
+        animation-delay: 0.75s;
+      }
+      .ctm-dot {
+        position: fixed;
+        width: 16px;
+        height: 16px;
+        border-radius: 9999px;
+        background: #ef4444;
+        border: 2.5px solid #ffffff;
+        box-shadow: 0 0 14px rgba(239, 68, 68, 0.95), 0 2px 6px rgba(0, 0, 0, 0.45);
+        box-sizing: border-box;
+        pointer-events: none;
+        animation: ctmDotBeat 1.2s ease-in-out infinite;
+      }
+      .ctm-label {
+        position: fixed;
+        max-width: 280px;
+        padding: 6px 11px;
+        border-radius: 9999px;
+        background: rgba(17, 24, 39, 0.94);
+        color: #f9fafb;
+        border: 1.5px solid #ef4444;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
+        font: 600 12.5px/1.35 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        letter-spacing: 0.01em;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        pointer-events: none;
+      }
+      .ctm-label-dot {
+        display: inline-block;
+        width: 7px;
+        height: 7px;
+        border-radius: 9999px;
+        background: #ef4444;
+        margin-right: 6px;
+        vertical-align: middle;
+      }
+    </style>
+    <div class="ctm-root">
+      <div class="ctm-box"></div>
+      <div class="ctm-ring"></div>
+      <div class="ctm-ring2"></div>
+      <div class="ctm-dot"></div>
+      <div class="ctm-label" style="display:none;"><span class="ctm-label-dot"></span><span class="ctm-label-txt"></span></div>
+    </div>
+  `;
+
+  const rootDiv = shadow.querySelector('.ctm-root');
+  const boxEl = shadow.querySelector('.ctm-box');
+  const ringEl = shadow.querySelector('.ctm-ring');
+  const ring2El = shadow.querySelector('.ctm-ring2');
+  const dotEl = shadow.querySelector('.ctm-dot');
+  const labelEl = shadow.querySelector('.ctm-label');
+  const labelTxt = shadow.querySelector('.ctm-label-txt');
+
+  if (label) {
+    labelTxt.textContent = label;
+    labelEl.style.display = 'block';
+  }
+
+  function placeAt(px, py, rect) {
+    dotEl.style.left = `${px}px`;
+    dotEl.style.top = `${py}px`;
+    ringEl.style.left = `${px}px`;
+    ringEl.style.top = `${py}px`;
+    ring2El.style.left = `${px}px`;
+    ring2El.style.top = `${py}px`;
+
+    if (rect) {
+      boxEl.style.display = 'block';
+      boxEl.style.left = `${Math.round(rect.left - 3)}px`;
+      boxEl.style.top = `${Math.round(rect.top - 3)}px`;
+      boxEl.style.width = `${Math.round(rect.width + 6)}px`;
+      boxEl.style.height = `${Math.round(rect.height + 6)}px`;
+    } else {
+      boxEl.style.display = 'none';
+    }
+
+    if (label) {
+      const curW = window.innerWidth || vw;
+      const curH = window.innerHeight || vh;
+      const placeLeft = px > curW - 260;
+      const placeAbove = py > curH - 80;
+      labelEl.style.left = `${Math.max(10, Math.min(curW - 220, placeLeft ? px - 220 : px + 18))}px`;
+      labelEl.style.top = `${Math.max(10, Math.min(curH - 42, placeAbove ? py - 42 : py - 14))}px`;
+    }
+  }
+
+  placeAt(cx, cy, boxRect);
+  (document.body || document.documentElement).appendChild(host);
+
+  const syncPosition = () => {
+    if (!targetEl || !targetEl.isConnected) return;
+    const r = targetEl.getBoundingClientRect();
+    placeAt(Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2), r);
+  };
+
+  let cleaned = false;
+  let fadeTimer = null;
+  let removeTimer = null;
+
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    window.removeEventListener('scroll', syncPosition, true);
+    window.removeEventListener('resize', syncPosition);
+    document.removeEventListener('click', onUserClick, true);
+    if (fadeTimer) clearTimeout(fadeTimer);
+    if (removeTimer) clearTimeout(removeTimer);
+    if (host.isConnected) host.remove();
+    if (window.__ctmPointerCleanup === cleanup) {
+      window.__ctmPointerCleanup = null;
+    }
+  };
+
+  const onUserClick = (ev) => {
+    if (!targetEl) return;
+    if (ev.target === targetEl || targetEl.contains(ev.target)) {
+      dotEl.style.background = '#22c55e';
+      rootDiv.style.opacity = '0';
+      setTimeout(cleanup, 280);
+    }
+  };
+
+  window.addEventListener('scroll', syncPosition, true);
+  window.addEventListener('resize', syncPosition);
+  document.addEventListener('click', onUserClick, true);
+  window.__ctmPointerCleanup = cleanup;
+
+  fadeTimer = setTimeout(() => {
+    rootDiv.style.opacity = '0';
+  }, Math.max(1000, durationSec * 1000 - 350));
+  removeTimer = setTimeout(cleanup, durationSec * 1000);
+
+  const elText = targetEl
+    ? (targetEl.getAttribute('aria-label') || targetEl.innerText || targetEl.textContent || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 60)
+    : '';
+
+  return {
+    ok: true,
+    mode,
+    x: cx,
+    y: cy,
+    elementText: elText,
+    durationSec,
+  };
+}
+
+async function executeTabInspectItem(item) {
+  const startedAt = Date.now();
+  const params = parseStructuredTagParams(item.command);
+  const action = (params.action || 'read').toLowerCase();
+
+  try {
+    if (action === 'list') {
+      const allTabs = await chrome.tabs.query({});
+      const webTabs = allTabs.filter((t) => typeof t.id === 'number' && isInspectableWebUrl(t.url));
+      const lines = [
+        `Pestañas abiertas en Chrome (${webTabs.length}):`,
+        ...webTabs.map((t) => {
+          const flags = [];
+          if (t.active) flags.push('activa');
+          if (CTM.isClaudeUrl(t.url)) flags.push('Claude');
+          if (t.id === lastInspectedBrowserTabId) flags.push('última inspeccionada');
+          const suffix = flags.length > 0 ? ` [${flags.join(', ')}]` : '';
+          return `- tabId=${t.id} | ${t.title || '(sin título)'} | ${t.url}${suffix}`;
+        }),
+      ];
+      const formatted = lines.join('\n');
+      item.exitCode = 0;
+      item.durationMs = Date.now() - startedAt;
+      item.stdout = formatted;
+      item.formattedForClaude = formatted;
+      item.status = 'done';
+      broadcastState();
+      return true;
+    }
+
+    const parsedTabId = params.tabid ? Number.parseInt(params.tabid, 10) : null;
+    const resolved = await resolveExternalBrowserTab({
+      tabId: Number.isInteger(parsedTabId) ? parsedTabId : null,
+      match: params.match || params.url || params.title || '',
+      preferLastInspected: false,
+    });
+
+    if (!resolved.ok || !resolved.tab) {
+      item.exitCode = 1;
+      item.durationMs = Date.now() - startedAt;
+      item.error = resolved.error || 'No se encontró ninguna pestaña para inspeccionar.';
+      item.formattedForClaude = `No se pudo inspeccionar la pestaña: ${item.error}`;
+      item.status = 'error';
+      broadcastState();
+      return false;
+    }
+
+    const tab = resolved.tab;
+    lastInspectedBrowserTabId = tab.id;
+
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: pageExtractTabHtmlSnapshot,
+      args: [{ selector: params.selector || '', maxHtmlChars: 14000, maxElements: 60 }],
+    });
+
+    const snap = results?.[0]?.result;
+    if (!snap || !snap.ok) {
+      item.exitCode = 1;
+      item.durationMs = Date.now() - startedAt;
+      item.error = snap?.error || 'No se pudo leer el DOM de la pestaña.';
+      item.formattedForClaude = `No se pudo inspeccionar la pestaña [${tab.id}]: ${item.error}`;
+      item.status = 'error';
+      broadcastState();
+      return false;
+    }
+
+    const elemLines =
+      Array.isArray(snap.elements) && snap.elements.length > 0
+        ? [
+            `Elementos interactivos (${snap.elements.length}):`,
+            ...snap.elements.map(
+              (el, idx) =>
+                `${idx + 1}. <${el.tag}${el.type ? ` type="${el.type}"` : ''}> "${el.label}" · selector: \`${el.selector}\` · pos: (${el.x}, ${el.y}) [${el.w}x${el.h}]${el.inViewport ? '' : ' (fuera de viewport)'}`,
+            ),
+          ]
+        : ['Elementos interactivos: (ninguno visible)'];
+
+    const formatted = [
+      `Inspección de pestaña [tabId=${tab.id}]`,
+      `Título: ${snap.title || tab.title || '(sin título)'}`,
+      `URL: ${snap.url || tab.url}`,
+      `Viewport: ${snap.viewport.width}x${snap.viewport.height} (scroll ${snap.viewport.scrollX}, ${snap.viewport.scrollY})`,
+      '',
+      ...elemLines,
+      '',
+      'HTML limpio:',
+      '```html',
+      snap.html,
+      '```',
+    ].join('\n');
+
+    item.exitCode = 0;
+    item.durationMs = Date.now() - startedAt;
+    item.stdout = formatted;
+    item.formattedForClaude = formatted;
+    item.status = 'done';
+    broadcastState();
+    return true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    item.exitCode = 1;
+    item.durationMs = Date.now() - startedAt;
+    item.error = msg;
+    item.formattedForClaude = `No se pudo inspeccionar la pestaña: ${msg}`;
+    item.status = 'error';
+    broadcastState();
+    return false;
+  }
+}
+
+async function executePointOverlayItem(item) {
+  const startedAt = Date.now();
+  const params = parseStructuredTagParams(item.command);
+  const parsedTabId = params.tabid ? Number.parseInt(params.tabid, 10) : null;
+  const durationSec = params.duration ? Number.parseFloat(params.duration) : 12;
+
+  try {
+    const resolved = await resolveExternalBrowserTab({
+      tabId: Number.isInteger(parsedTabId) ? parsedTabId : null,
+      match: params.match || params.url || params.title || '',
+      preferLastInspected: true,
+    });
+
+    if (!resolved.ok || !resolved.tab) {
+      item.exitCode = 1;
+      item.durationMs = Date.now() - startedAt;
+      item.error = resolved.error || 'No se encontró una pestaña abierta para dibujar el punto rojo.';
+      item.formattedForClaude = `No se pudo señalar el elemento: ${item.error}`;
+      item.status = 'error';
+      broadcastState();
+      return false;
+    }
+
+    const tab = resolved.tab;
+    lastInspectedBrowserTabId = tab.id;
+
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: pageDrawRedPointerOverlay,
+      args: [
+        {
+          selector: params.selector || '',
+          text: params.text || '',
+          x: params.x ?? '',
+          y: params.y ?? '',
+          label: params.label || params.message || params.motivo || '',
+          durationSec: Number.isFinite(durationSec) ? durationSec : 12,
+        },
+      ],
+    });
+
+    const res = results?.[0]?.result;
+    if (!res || !res.ok) {
+      item.exitCode = 1;
+      item.durationMs = Date.now() - startedAt;
+      item.error = res?.error || 'No se pudo dibujar el puntito rojo en la pestaña.';
+      item.formattedForClaude = `No se pudo señalar en la pestaña [${tab.id}]: ${item.error}`;
+      item.status = 'error';
+      broadcastState();
+      return false;
+    }
+
+    const targetDesc =
+      res.mode === 'element'
+        ? `elemento${res.elementText ? ` "${res.elementText}"` : ''} en (${res.x}, ${res.y})`
+        : `coordenadas (${res.x}, ${res.y})`;
+    const formatted = `Puntito rojo mostrado en pestaña [tabId=${tab.id}] "${tab.title || tab.url}" sobre ${targetDesc} durante ${res.durationSec}s.`;
+
+    item.exitCode = 0;
+    item.durationMs = Date.now() - startedAt;
+    item.stdout = formatted;
+    item.formattedForClaude = formatted;
+    item.status = 'done';
+    broadcastState();
+    return true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    item.exitCode = 1;
+    item.durationMs = Date.now() - startedAt;
+    item.error = msg;
+    item.formattedForClaude = `No se pudo señalar en la pestaña: ${msg}`;
+    item.status = 'error';
+    broadcastState();
+    return false;
+  }
 }
 
 async function executeSingleItem(item) {
@@ -1549,6 +2556,14 @@ async function executeSingleItem(item) {
   item.error = '';
   item.sentState = 'idle';
   broadcastState({ scrollTop: true });
+
+  // Inspección de otra pestaña ([CTM:TAB]) y puntero visual ([CTM:POINT]) corren directo en Chrome
+  if (item.blockType === 'tab') {
+    return await executeTabInspectItem(item);
+  }
+  if (item.blockType === 'point') {
+    return await executePointOverlayItem(item);
+  }
 
   if (!isConnected || !config?.token) {
     const okConn = await detectCli({ silent: true });
@@ -1719,7 +2734,12 @@ async function processBatchQueue() {
     while (batchQueue.length > 0) {
       const batchId = batchQueue.shift();
       const batch = getBatch(batchId);
-      if (!batch || batch.stopped) continue;
+      if (!batch || batch.stopped || batch.sentCombined) continue;
+      if (!isBatchStillOnActiveConversation(batch)) {
+        batch.stopped = true;
+        cancelRemainingInBatch(batch, 0, 'Omitido porque cambiaste de conversación.');
+        continue;
+      }
 
       activeBatchId = batch.id;
       batch.pausedForConfirm = false;
@@ -1731,8 +2751,9 @@ async function processBatchQueue() {
       for (let i = 0; i < items.length; i += 1) {
         const item = items[i];
 
-        if (batch.stopped || chainStoppedByUser) {
-          cancelRemainingInBatch(batch, i, 'Detenido por el usuario.');
+        if (batch.stopped || chainStoppedByUser || !isBatchStillOnActiveConversation(batch)) {
+          batch.stopped = true;
+          cancelRemainingInBatch(batch, i, 'Detenido por el usuario o cambio de chat.');
           break;
         }
 
@@ -1793,7 +2814,7 @@ async function processBatchQueue() {
         chainPausedReason = null;
       }
 
-      if (config?.autoSend && !batch.sentCombined) {
+      if (config?.autoSend && !batch.sentCombined && !batch.stopped && isBatchStillOnActiveConversation(batch)) {
         await sendBatchResultToClaude(batch, true);
         touchChainActivity();
       }
@@ -1808,7 +2829,15 @@ async function processBatchQueue() {
 }
 
 function approveConfirmItem(item) {
-  if (!item) return;
+  if (!item || item.status !== 'confirm') return;
+  const st = typeof item.tabId === 'number' ? tabStates[String(item.tabId)] : null;
+  if (st && item.convKey && st.currentConvKey && item.convKey !== st.currentConvKey) {
+    item.status = 'cancelled';
+    item.cancelReason = 'Omitido porque cambiaste de conversación.';
+    broadcastState();
+    return;
+  }
+
   item.approvedByUser = true;
   item.status = 'pending';
   chainPausedReason = null;
@@ -1826,13 +2855,22 @@ function approveConfirmItem(item) {
     batch.itemIds.push(item.id);
     item.batchId = batch.id;
   }
+  if (batch.sentCombined) return;
   batch.stopped = false;
   broadcastState();
   enqueueBatch(batch.id);
 }
 
 async function rejectConfirmItem(item) {
-  if (!item) return;
+  if (!item || item.status !== 'confirm') return;
+  const st = typeof item.tabId === 'number' ? tabStates[String(item.tabId)] : null;
+  if (st && item.convKey && st.currentConvKey && item.convKey !== st.currentConvKey) {
+    item.status = 'cancelled';
+    item.cancelReason = 'Omitido porque cambiaste de conversación.';
+    broadcastState();
+    return;
+  }
+
   item.status = 'rejected';
   chainPausedReason = null;
 
@@ -1856,7 +2894,7 @@ async function rejectConfirmItem(item) {
 
   broadcastState();
 
-  if (config?.autoSend) {
+  if (config?.autoSend && !batch.sentCombined) {
     await sendBatchResultToClaude(batch, true);
   } else {
     emitStatus('Comando rechazado', 'warn');
@@ -1865,6 +2903,7 @@ async function rejectConfirmItem(item) {
 
 function runManualItem(item) {
   if (!item) return;
+  if (item.status === 'running') return;
   item.approvedByUser = true;
   item.status = 'pending';
   item.sentState = 'idle';
@@ -1896,7 +2935,7 @@ async function sendManualItem(item) {
     targetBatch.itemIds.push(item.id);
     item.batchId = targetBatch.id;
   }
-  await sendBatchResultToClaude(targetBatch, true);
+  await sendBatchResultToClaude(targetBatch, true, { forceManual: true });
 }
 
 // ===========================================================================
@@ -1935,10 +2974,20 @@ function syncProtocolBlocks(tabId, data, { editorReady = null, url = '' } = {}) 
         typeof data.currentEffort === 'string' && data.currentEffort
           ? data.currentEffort
           : prevConv?.currentEffort || null,
+      usageStats:
+        data.usageStats && typeof data.usageStats === 'object'
+          ? data.usageStats
+          : prevConv?.usageStats || null,
       messages: Array.isArray(data.messages) ? data.messages : [],
     });
   }
   void ensureCliWebSocket();
+
+  // Si la SPA de Claude está en plena transición entre dos chats (URL != data-conv-id), esperar a que estabilice
+  if (data.transitioning) {
+    broadcastState({ persist: false });
+    return;
+  }
 
   const convKey = data.convId || `tab:${tabId}`;
   const allBlocks = Array.isArray(data.blocks) ? data.blocks : [];
@@ -1956,6 +3005,12 @@ function syncProtocolBlocks(tabId, data, { editorReady = null, url = '' } = {}) 
   if (isFreshNewChatTransition) {
     const oldKey = st.currentConvKey;
     st.currentConvKey = data.convId;
+    if (Array.isArray(knownBlocksByConv[oldKey])) {
+      for (const bid of knownBlocksByConv[oldKey]) {
+        rememberBlockForConv(data.convId, bid);
+      }
+      delete knownBlocksByConv[oldKey];
+    }
     for (const item of feedItems) {
       if (item.tabId === tabId && item.convKey === oldKey) {
         item.convKey = data.convId;
@@ -1970,50 +3025,33 @@ function syncProtocolBlocks(tabId, data, { editorReady = null, url = '' } = {}) 
 
   const seedInitialConversationBlocks = (blocksToSeed) => {
     const chronological = [...blocksToSeed].reverse();
-    const lastTurnBlocks = [];
     chronological.forEach((block) => {
       if (!block.isStreaming) {
         if (!st.seededBlockIds.includes(block.id)) {
           st.seededBlockIds.push(block.id);
         }
-        if (block.isLastMessage) lastTurnBlocks.push(block);
+        rememberBlockForConv(convKey, block.id);
       }
     });
-
-    if (lastTurnBlocks.length > 0) {
-      const seedBatch = createBatch({
-        tabId,
-        convKey,
-        turnKey: lastTurnBlocks[0].turnKey,
-        triggeredAutomatically: false,
-        countedInChain: true,
-      });
-      const created = lastTurnBlocks.map((b, idx) => {
-        const item = createOrUpdateItemFromBlock(b, 'pending', {
-          tabId,
-          convKey,
-          batchId: seedBatch.id,
-          stepIndex: idx + 1,
-          stepTotal: lastTurnBlocks.length,
-        });
-        seedBatch.itemIds.push(item.id);
-        return item;
-      });
-      insertItemsAtTop(created);
-      broadcastState({ scrollTop: true });
-      return;
-    }
-
     broadcastState();
   };
 
   if (convKey !== st.currentConvKey) {
+    const previousConvKey = st.currentConvKey;
     st.currentConvKey = convKey;
     st.lastSeenHumanCount = humanCount;
     st.expectedAutoHumanCount = null;
-    st.seededBlockIds = [];
-    st.handledBlockIds = [];
+    st.convSwitchedAt = Date.now();
+    // Restaurar memoria de bloques ya conocidos si volvemos a un chat visitado antes
+    const remembered = Array.isArray(knownBlocksByConv[convKey]) ? [...knownBlocksByConv[convKey]] : [];
+    st.seededBlockIds = remembered;
+    st.handledBlockIds = [...remembered];
     st.awaitingInitialHydration = Boolean(data.convId) && (data.totalMessages || 0) === 0;
+
+    // Cancelar cualquier lote activo/encolado/pendiente de confirmación de la conversación anterior
+    if (previousConvKey) {
+      abortBatchesForTab(tabId, previousConvKey, 'Cambiaste de conversación.');
+    }
     resetChainStateForNewHumanTurn();
 
     if (st.awaitingInitialHydration) {
@@ -2031,12 +3069,14 @@ function syncProtocolBlocks(tabId, data, { editorReady = null, url = '' } = {}) 
       return;
     }
     st.awaitingInitialHydration = false;
+    st.convSwitchedAt = Date.now();
     st.lastSeenHumanCount = humanCount;
     seedInitialConversationBlocks(protocolBlocks);
     return;
   }
 
   if (humanCount > st.lastSeenHumanCount) {
+    st.convSwitchedAt = 0;
     if (st.expectedAutoHumanCount !== null && humanCount <= st.expectedAutoHumanCount) {
       st.expectedAutoHumanCount = null;
     } else {
@@ -2047,11 +3087,32 @@ function syncProtocolBlocks(tabId, data, { editorReady = null, url = '' } = {}) 
 
   const seededSet = new Set(st.seededBlockIds);
   const handledSet = new Set(st.handledBlockIds);
+  const inSwitchGraceWindow =
+    typeof st.convSwitchedAt === 'number' &&
+    st.convSwitchedAt > 0 &&
+    Date.now() - st.convSwitchedAt < CONV_SWITCH_HYDRATION_GRACE_MS;
+  const lastRoleIsHuman = data.lastMessageRole === 'human';
   const chronological = [...protocolBlocks].reverse();
   const turnsMap = new Map();
 
   for (const block of chronological) {
-    if (seededSet.has(block.id) || handledSet.has(block.id)) continue;
+    if (seededSet.has(block.id) || handledSet.has(block.id) || isBlockKnownForConv(convKey, block.id)) {
+      continue;
+    }
+
+    // REGLA ANTI-REINYECCIÓN:
+    // 1) Nunca auto-ejecutar bloques de mensajes antiguos (por scroll, virtualización o clicks en botones de la UI).
+    // 2) Nunca auto-ejecutar si el último mensaje del chat ya es del usuario (ese turno de Claude ya quedó atrás).
+    // 3) Durante la ventana de hidratación tras cambiar de chat, sembrar bloques ya terminados sin ejecutarlos.
+    if (!block.isLastMessage || lastRoleIsHuman || (inSwitchGraceWindow && !block.isStreaming)) {
+      if (!block.isStreaming) {
+        seededSet.add(block.id);
+        st.seededBlockIds.push(block.id);
+        rememberBlockForConv(convKey, block.id);
+      }
+      continue;
+    }
+
     const list = turnsMap.get(block.turnKey) || [];
     list.push(block);
     turnsMap.set(block.turnKey, list);
@@ -2084,6 +3145,7 @@ function syncProtocolBlocks(tabId, data, { editorReady = null, url = '' } = {}) 
       if (!handledSet.has(b.id)) {
         handledSet.add(b.id);
         st.handledBlockIds.push(b.id);
+        rememberBlockForConv(convKey, b.id);
       }
     });
 
@@ -2237,7 +3299,9 @@ function handleResumeChain() {
   while (pausedBatchIds.length > 0) {
     const nextId = pausedBatchIds.shift();
     const next = getBatch(nextId);
-    if (next && !next.stopped) enqueueBatch(next.id);
+    if (next && !next.stopped && !next.sentCombined && isBatchStillOnActiveConversation(next)) {
+      enqueueBatch(next.id);
+    }
   }
 
   emitStatus('Cadena reanudada ✓', 'ok');
@@ -2459,6 +3523,16 @@ if (typeof chrome !== 'undefined' && chrome.tabs) {
   chrome.tabs.onUpdated?.addListener((tabId, changeInfo, tab) => {
     if (!tab) return;
     if (CTM.isClaudeUrl(tab.url)) {
+      if (changeInfo.url) {
+        const st = tabStates[String(tabId)];
+        const m = String(changeInfo.url).match(/\/chat\/([^/?#]+)/i);
+        const nextUrlConvId = m ? m[1] : `tab:${tabId}`;
+        if (st && st.currentConvKey && st.currentConvKey !== nextUrlConvId && st.currentConvKey !== `tab:${tabId}`) {
+          abortBatchesForTab(tabId, st.currentConvKey, 'Cambiaste de conversación.');
+          st.convSwitchedAt = Date.now();
+          broadcastState();
+        }
+      }
       if (changeInfo.status === 'complete' || changeInfo.url) {
         void ensureInitialized().then(async () => {
           if (tab.active) activeClaudeTabId = tabId;

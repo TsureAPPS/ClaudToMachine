@@ -420,6 +420,36 @@
       );
     }
 
+    lines.push(
+      '9. Inspección de otras pestañas del navegador y puntero visual guía:',
+      '   - Cuando el usuario te pida revisar o guiarlo en otra página web abierta en Chrome, puedes listar pestañas o leer su HTML limpio y elementos interactivos (con selectores CSS y coordenadas x,y) usando:',
+      '',
+      '[CTM:TAB]',
+      'list',
+      '[/CTM:TAB]',
+      '',
+      '   o para leer la pestaña activa distinta de Claude (o una específica):',
+      '',
+      '[CTM:TAB]',
+      'action: read',
+      'tabId: <id opcional>',
+      'match: <texto parcial del título o URL opcional>',
+      'selector: <selector CSS opcional para una sección concreta>',
+      '[/CTM:TAB]',
+      '',
+      '   - Para señalar visualmente dónde debe hacer clic o mirar el usuario, dibuja un puntito rojo pulsante en esa pestaña durante unos segundos usando:',
+      '',
+      '[CTM:POINT]',
+      'tabId: <id opcional; si se omite usa la última pestaña inspeccionada>',
+      'selector: <selector CSS del elemento (preferido)>',
+      'text: <texto visible del botón/enlace si no tienes selector exacto>',
+      'x: <coordenada X aproximada en px o %>',
+      'y: <coordenada Y aproximada en px o %>',
+      'label: <indicación corta junto al puntito rojo>',
+      'duration: <segundos, ej. 12>',
+      '[/CTM:POINT]',
+    );
+
     const activeSkills =
       health && health.skillsInjectEnabled !== false && Array.isArray(health.skills)
         ? health.skills.filter((s) => s && typeof s.name === 'string' && s.name.trim())
@@ -458,7 +488,7 @@
     } else {
       lines.push(
         '',
-        'Confirma brevemente en una frase que entendiste el protocolo (sin incluir bloques [CTM:RUN], [CTM:DELEGATE] ni [CTM:SKILL] de ejemplo en tu confirmación) y espera mi siguiente instrucción.',
+        'Confirma brevemente en una frase que entendiste el protocolo (sin incluir bloques [CTM:RUN], [CTM:DELEGATE], [CTM:SKILL], [CTM:TAB] ni [CTM:POINT] de ejemplo en tu confirmación) y espera mi siguiente instrucción.',
       );
     }
 

@@ -147,6 +147,7 @@ const SLASH_COMMANDS: Array<{
   { command: '/transfer', aliases: ['/trasladar', '/migrar', '/handoff'], description: 'Recopilar chat actual en .md e inyectarlo en otra sesión de Claude' },
   { command: '/model', aliases: ['/modelo', '/models'], description: 'Consultar o cambiar el modelo de Claude Web' },
   { command: '/esfuerzo', aliases: ['/effort'], description: 'Consultar o cambiar el esfuerzo (Bajo, Medio, Alto, Extra, Máx)' },
+  { command: '/usage', aliases: ['/uso', '/tokens', '/limites', '/limits'], description: 'Ver consumo estimado de tokens, contexto acumulado y peso del modelo' },
   { command: '/skills', aliases: ['/skill'], description: 'Instalar y gestionar skills (<skills> en el prompt inicial)' },
   { command: '/log', aliases: ['/logs'], description: 'Cambiar al panel de Log Listening' },
   { command: '/extencion', aliases: ['/extension', '/ext', '/install'], description: 'Extraer extensión y abrir guía paso a paso' },
@@ -242,6 +243,10 @@ function isAutoCommandResultMessage(text: string): boolean {
     /^Resultado del agente delegado\b/i.test(trimmed) ||
     /^Skill cargada:/i.test(trimmed) ||
     /^No se pudo cargar la skill\b/i.test(trimmed) ||
+    /^Inspecci[oó]n de pesta[ñn]a\b/i.test(trimmed) ||
+    /^Pesta[ñn]as abiertas en Chrome\b/i.test(trimmed) ||
+    /^Puntito rojo mostrado\b/i.test(trimmed) ||
+    /^No se pudo (?:inspeccionar|se[ñn]alar)\b/i.test(trimmed) ||
     /^El usuario rechaz[oó] ejecutar este comando/i.test(trimmed)
   );
 }
@@ -258,6 +263,123 @@ function buildAnimatedProgressBar(tick: number, width = 24): string {
   const rawPos = tick % cycle;
   const pos = rawPos <= travel ? rawPos : cycle - rawPos;
   return `${'░'.repeat(pos)}${seg}${'░'.repeat(safeWidth - segLen - pos)}`;
+}
+
+function formatCompactTokens(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 10_000) return `${(n / 1_000).toFixed(1)}k`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(2)}k`;
+  return String(Math.round(n));
+}
+
+function buildUsageBar(pct: number, width = 20): string {
+  const clamped = Math.max(0, Math.min(100, pct));
+  const filled = Math.round((clamped / 100) * width);
+  return `${'█'.repeat(filled)}${'░'.repeat(Math.max(0, width - filled))}`;
+}
+
+function computeEstimatedUsage(snapshot: BridgeSnapshot): {
+  totalMessages: number;
+  humanTurns: number;
+  assistantTurns: number;
+  totalChars: number;
+  totalWords: number;
+  contextTokens: number;
+  cumulativeTokens: number;
+  avgDivisor: number;
+  contextLimit: number;
+  contextPct: number;
+  modelName: string;
+  modelWeight: number;
+  effortLabel: string;
+  effortMultiplier: number;
+  weightedTokens: number;
+} {
+  const rs = snapshot.remoteState;
+  const rawModel = rs?.currentModel || snapshot.claudeModels.currentModel || 'Sonnet';
+  const rawEffort = rs?.currentEffort || snapshot.claudeModels.currentEffort || '';
+
+  let stats = rs?.usageStats ?? null;
+  if (!stats) {
+    const msgs = rs?.messages ?? [];
+    let runningCtx = msgs.length > 0 ? 1200 : 0;
+    let cumulative = 0;
+    let chars = 0;
+    let words = 0;
+    let humanTurns = 0;
+    let assistantTurns = 0;
+    for (const m of msgs) {
+      const txt = m.text || '';
+      const c = txt.length;
+      chars += c;
+      words += txt.trim() ? txt.trim().split(/\s+/).length : 0;
+      const dense = (txt.match(/[áéíóúüñÁÉÍÓÚÜÑ¿¡{}<>[\]`=;/\\]/g)?.length ?? 0) / Math.max(1, c);
+      const div = dense >= 0.025 ? 3.2 : 3.8;
+      const t = Math.ceil(c / div);
+      if (m.role === 'human') {
+        humanTurns += 1;
+        runningCtx += t;
+      } else {
+        assistantTurns += 1;
+        cumulative += runningCtx + t;
+        runningCtx += t;
+      }
+    }
+    if (assistantTurns === 0 && humanTurns > 0) cumulative = runningCtx;
+    stats = {
+      totalMessages: msgs.length,
+      humanTurns,
+      assistantTurns,
+      totalChars: chars,
+      totalWords: words,
+      contextTokens: runningCtx,
+      cumulativeTokens: cumulative,
+      avgDivisor: 3.3,
+    };
+  }
+
+  const modelLower = rawModel.toLowerCase();
+  const modelWeight = /haiku/.test(modelLower)
+    ? 0.3
+    : /opus|fable/.test(modelLower)
+      ? 3.0
+      : 1.0;
+
+  const effText = `${rawEffort} ${rawModel}`.toLowerCase();
+  let effortLabel = rawEffort || 'Medio';
+  let effortMultiplier = 1.0;
+  if (/\b(m[aá]x|m[aá]ximo)\b/.test(effText)) {
+    effortLabel = 'Máx';
+    effortMultiplier = 4.0;
+  } else if (/\b(extra|xhigh)\b/.test(effText)) {
+    effortLabel = 'Extra';
+    effortMultiplier = 2.2;
+  } else if (/\b(alto|high)\b/.test(effText)) {
+    effortLabel = 'Alto';
+    effortMultiplier = 1.5;
+  } else if (/\b(bajo|low)\b/.test(effText)) {
+    effortLabel = 'Bajo';
+    effortMultiplier = 0.8;
+  } else if (/\b(medio|medium)\b/.test(effText)) {
+    effortLabel = 'Medio';
+    effortMultiplier = 1.0;
+  }
+
+  const contextLimit = 200_000;
+  const contextPct = Math.min(100, (stats.contextTokens / contextLimit) * 100);
+  const weightedTokens = Math.round(stats.cumulativeTokens * modelWeight * effortMultiplier);
+
+  return {
+    ...stats,
+    contextLimit,
+    contextPct,
+    modelName: rawModel,
+    modelWeight,
+    effortLabel,
+    effortMultiplier,
+    weightedTokens,
+  };
 }
 
 function getStatusBadge(job: CommandJob): { symbol: string; color: string; label: string } {
@@ -280,18 +402,20 @@ function stripCtmRunBlocks(text: string): {
   hasCtmBlock: boolean;
   streamingCtmBlock: boolean;
 } {
-  const hasCtmBlock = /\[CTM:(?:RUN|DELEGATE|SKILL)/i.test(text);
+  const hasCtmBlock = /\[CTM:(?:RUN|DELEGATE|SKILL|TAB|POINT)/i.test(text);
   if (!hasCtmBlock) {
     return { cleaned: text.trim(), hasCtmBlock: false, streamingCtmBlock: false };
   }
 
-  // 1) Elimina bloques completos [CTM:RUN], [CTM:DELEGATE] y [CTM:SKILL]
+  // 1) Elimina bloques completos [CTM:RUN], [CTM:DELEGATE], [CTM:SKILL], [CTM:TAB] y [CTM:POINT]
   let cleaned = text.replace(/\[CTM:RUN[^\]]*\][\s\S]*?\[\/CTM:RUN\]/gi, '');
   cleaned = cleaned.replace(/\[CTM:DELEGATE[^\]]*\][\s\S]*?\[\/CTM:DELEGATE\]/gi, '');
   cleaned = cleaned.replace(/\[CTM:SKILL[^\]]*\][\s\S]*?\[\/CTM:SKILL\]/gi, '');
+  cleaned = cleaned.replace(/\[CTM:TAB[^\]]*\][\s\S]*?\[\/CTM:TAB\]/gi, '');
+  cleaned = cleaned.replace(/\[CTM:POINT[^\]]*\][\s\S]*?\[\/CTM:POINT\]/gi, '');
   // 2) Detecta y oculta bloques abiertos aún en streaming
-  const streamingCtmBlock = /\[CTM:(?:RUN|DELEGATE|SKILL)/i.test(cleaned);
-  cleaned = cleaned.replace(/\[CTM:(?:RUN|DELEGATE|SKILL)[^\]]*\][\s\S]*$/gi, '');
+  const streamingCtmBlock = /\[CTM:(?:RUN|DELEGATE|SKILL|TAB|POINT)/i.test(cleaned);
+  cleaned = cleaned.replace(/\[CTM:(?:RUN|DELEGATE|SKILL|TAB|POINT)[^\]]*\][\s\S]*$/gi, '');
   // 3) Oculta bloques de código inline "# [CTM:RUN]"
   cleaned = cleaned.replace(/```[^\n]*\n\s*#\s*\[CTM:RUN[^\]]*\][\s\S]*?(?:```|$)/gi, '');
   cleaned = cleaned.replace(/\n{3,}/g, '\n\n').trim();
@@ -485,6 +609,7 @@ export function ClaudToMachineApp({
   const [skillInstalling, setSkillInstalling] = useState<boolean>(false);
   const [modelPickerOpen, setModelPickerOpen] = useState<boolean>(false);
   const [effortPickerOpen, setEffortPickerOpen] = useState<boolean>(false);
+  const [usagePanelOpen, setUsagePanelOpen] = useState<boolean>(false);
   const [sessionPickerMode, setSessionPickerMode] = useState<null | 'select' | 'transfer'>(null);
   const [sessionPickerIndex, setSessionPickerIndex] = useState<number>(0);
   const [sessionTransferring, setSessionTransferring] = useState<boolean>(false);
@@ -565,6 +690,7 @@ export function ClaudToMachineApp({
     setHelpOpen(false);
     setModelPickerOpen(false);
     setEffortPickerOpen(false);
+    setUsagePanelOpen(false);
     setSessionPickerMode(null);
     if (next === 'install') {
       if (!extensionGuide) {
@@ -703,6 +829,22 @@ export function ClaudToMachineApp({
       }
       if (cmd === '/extencion' || cmd === '/extension' || cmd === '/install' || cmd === '/ext') {
         openMode('install');
+        return;
+      }
+      if (
+        cmd === '/usage' ||
+        cmd === '/uso' ||
+        cmd === '/tokens' ||
+        cmd === '/limites' ||
+        cmd === '/limits'
+      ) {
+        setHelpOpen(false);
+        setModelPickerOpen(false);
+        setEffortPickerOpen(false);
+        setSessionPickerMode(null);
+        controller.requestRemoteSync();
+        setUsagePanelOpen((prev) => !prev);
+        setNotice('Estimación local de tokens y consumo acumulado · Esc cerrar');
         return;
       }
       if (
@@ -1206,8 +1348,17 @@ export function ClaudToMachineApp({
         ? 4
         : visibleSessionCount + 4
       : 0;
+  const usagePanelRows =
+    usagePanelOpen && !isSlashMenuOpen && !modelPickerOpen && !effortPickerOpen && !sessionPickerMode
+      ? 9
+      : 0;
   const helpCardRows =
-    helpOpen && !isSlashMenuOpen && !modelPickerOpen && !effortPickerOpen && !sessionPickerMode
+    helpOpen &&
+    !isSlashMenuOpen &&
+    !modelPickerOpen &&
+    !effortPickerOpen &&
+    !sessionPickerMode &&
+    !usagePanelOpen
       ? 12
       : 0;
 
@@ -1223,6 +1374,7 @@ export function ClaudToMachineApp({
     modelPickerRows +
     effortPickerRows +
     sessionPickerRows +
+    usagePanelRows +
     helpCardRows +
     (1 + composerInputRows + 1) + // marginTop + líneas de input + fila de metadata del composer
     1 + // pie de estado
@@ -2219,6 +2371,36 @@ export function ClaudToMachineApp({
       if (key.pageDown || (key.ctrl && key.downArrow) || (key.shift && key.downArrow)) {
         const step = key.pageDown ? Math.max(4, Math.floor(remoteViewportRows / 2)) : 3;
         setScrollOffset((prev) => Math.max(0, prev - step));
+        return;
+      }
+
+      // Panel interactivo de consumo estimado (/usage)
+      if (usagePanelOpen) {
+        if (key.escape) {
+          setUsagePanelOpen(false);
+          setNotice('Panel de consumo cerrado');
+          return;
+        }
+        if (input.toLowerCase() === 'r') {
+          controller.requestRemoteSync();
+          setNotice('Recalculando consumo desde la pestaña de Claude...');
+          return;
+        }
+        if (input.toLowerCase() === 'm') {
+          setUsagePanelOpen(false);
+          handleRemoteSubmit('/model');
+          return;
+        }
+        if (input.toLowerCase() === 'e') {
+          setUsagePanelOpen(false);
+          handleRemoteSubmit('/esfuerzo');
+          return;
+        }
+        if (input.toLowerCase() === 't') {
+          setUsagePanelOpen(false);
+          handleRemoteSubmit('/transfer');
+          return;
+        }
         return;
       }
 
@@ -4638,6 +4820,67 @@ export function ClaudToMachineApp({
             </Box>
           )}
         </Box>
+      ) : usagePanelOpen ? (
+        (() => {
+          const u = computeEstimatedUsage(snapshot);
+          const ctxColor =
+            u.contextPct >= 65 ? THEME.err : u.contextPct >= 30 ? THEME.warn : THEME.ok;
+          const multColor = u.effortMultiplier >= 2.2 ? THEME.warn : THEME.ai;
+          return (
+            <Box
+              marginTop={1}
+              borderStyle="bold"
+              borderLeft
+              borderTop={false}
+              borderRight={false}
+              borderBottom={false}
+              borderColor={ctxColor}
+              paddingLeft={2}
+              flexDirection="column"
+            >
+              <Box justifyContent="space-between">
+                <Text color={ctxColor} bold wrap="truncate-end">
+                  ◆ Consumo estimado (local){' '}
+                  <Text color={THEME.muted} bold={false}>
+                    · {truncateLine(u.modelName, 24)} · Esfuerzo: {u.effortLabel} ({u.effortMultiplier}×)
+                  </Text>
+                </Text>
+                <Text color={THEME.muted}>r recalcular · esc cerrar</Text>
+              </Box>
+              <Text wrap="truncate-end">
+                <Text color={THEME.muted}>Contexto del chat:  </Text>
+                <Text color={ctxColor} bold>
+                  ~{formatCompactTokens(u.contextTokens)} / {formatCompactTokens(u.contextLimit)} ({u.contextPct.toFixed(1)}%)
+                </Text>
+                <Text color={ctxColor}>  {buildUsageBar(u.contextPct, 18)}</Text>
+              </Text>
+              <Text wrap="truncate-end">
+                <Text color={THEME.muted}>Acumulado en chat:  </Text>
+                <Text color={THEME.text} bold>~{formatCompactTokens(u.cumulativeTokens)} tokens</Text>
+                <Text color={THEME.muted}> (re-lectura acumulada · peso </Text>
+                <Text color={multColor} bold>~{formatCompactTokens(u.weightedTokens)} equiv.</Text>
+                <Text color={THEME.muted}>)</Text>
+              </Text>
+              <Text wrap="truncate-end">
+                <Text color={THEME.muted}>Próximo mensaje:    </Text>
+                <Text color={THEME.warn}>~{formatCompactTokens(u.contextTokens)} tokens</Text>
+                <Text color={THEME.muted}> de entrada al enviar 1 turno más</Text>
+              </Text>
+              <Text wrap="truncate-end">
+                <Text color={THEME.muted}>Texto visible:      </Text>
+                <Text color={THEME.text}>
+                  {u.humanTurns} tú / {u.assistantTurns} Claude · {u.totalWords.toLocaleString('es-ES')} palabras · {u.totalChars.toLocaleString('es-ES')} chars (÷{u.avgDivisor})
+                </Text>
+              </Text>
+              <Text color={THEME.muted} wrap="truncate-end">
+                Nota: estimado sobre texto visible (no incluye razonamiento oculto ni cuota real de tu cuenta).
+              </Text>
+              <Text color={THEME.muted} wrap="truncate-end">
+                <Text color={THEME.text}>m</Text> cambiar modelo  ·  <Text color={THEME.text}>e</Text> cambiar esfuerzo  ·  <Text color={THEME.text}>t</Text> /transfer a chat limpio  ·  <Text color={THEME.text}>esc</Text> cerrar
+              </Text>
+            </Box>
+          );
+        })()
       ) : helpOpen ? (
         <Box
           marginTop={1}
@@ -4666,7 +4909,7 @@ export function ClaudToMachineApp({
           </Text>
           <Text wrap="truncate-end">
             <Text color={THEME.accent} bold>/model       </Text>
-            <Text color={THEME.muted}>Consultar/cambiar modelo (/model haiku) · /esfuerzo [bajo|medio|alto|extra|max]</Text>
+            <Text color={THEME.muted}>Modelo (/model haiku) · /esfuerzo [bajo..max] · /usage consumo estimado</Text>
           </Text>
           <Text wrap="truncate-end">
             <Text color={THEME.accent} bold>/skills      </Text>
@@ -4727,19 +4970,34 @@ export function ClaudToMachineApp({
         </Box>
 
         <Box marginTop={0} justifyContent="space-between">
-          <Text color={THEME.muted} wrap="truncate-end">
-            <Text color={THEME.accent} bold>Remote Web</Text>
-            {'  '}
-            <Text color={THEME.ai}>Claude</Text>
-            {claudeReady &&
-            (snapshot.remoteState?.messages.length ?? 0) === 0 &&
-            snapshot.pendingOutgoing.length === 0 &&
-            (!snapshot.remoteState?.convId || /\/new(?:[/?#]|$)/i.test(snapshot.remoteState?.url || '')) ? (
-              <Text color={THEME.ok}>  · auto-CTM/ACP</Text>
-            ) : null}
-            {'  ·  '}
-            {shortCwd}
-          </Text>
+          {(() => {
+            const u = computeEstimatedUsage(snapshot);
+            const usageColor =
+              u.contextPct >= 65
+                ? THEME.err
+                : u.contextPct >= 30 || u.effortMultiplier >= 4
+                  ? THEME.warn
+                  : THEME.muted;
+            return (
+              <Text color={THEME.muted} wrap="truncate-end">
+                <Text color={THEME.accent} bold>Remote Web</Text>
+                {'  '}
+                <Text color={THEME.ai}>Claude</Text>
+                {claudeReady &&
+                (snapshot.remoteState?.messages.length ?? 0) === 0 &&
+                snapshot.pendingOutgoing.length === 0 &&
+                (!snapshot.remoteState?.convId || /\/new(?:[/?#]|$)/i.test(snapshot.remoteState?.url || '')) ? (
+                  <Text color={THEME.ok}>  · auto-CTM/ACP</Text>
+                ) : u.totalMessages > 0 ? (
+                  <Text color={usageColor}>
+                    {`  · ~${formatCompactTokens(u.contextTokens)} ctx (~${formatCompactTokens(u.cumulativeTokens)} acum)`}
+                  </Text>
+                ) : null}
+                {'  ·  '}
+                {shortCwd}
+              </Text>
+            );
+          })()}
           <Text color={THEME.muted} wrap="truncate-end">
             {' '}
             <Text color={THEME.text}>/</Text> comandos  <Text color={THEME.text}>↑↓</Text> scroll  <Text color={THEME.text}>tab</Text> log  <Text color={THEME.text}>esc</Text> salir

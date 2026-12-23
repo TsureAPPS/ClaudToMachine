@@ -244,6 +244,22 @@ function sanitizeRemoteState(raw: unknown): RemoteClaudeState | null {
     }
   }
 
+  let usageStats: RemoteClaudeState['usageStats'] = null;
+  if (src.usageStats && typeof src.usageStats === 'object') {
+    const u = src.usageStats as Record<string, unknown>;
+    const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+    usageStats = {
+      totalMessages: num(u.totalMessages),
+      humanTurns: num(u.humanTurns),
+      assistantTurns: num(u.assistantTurns),
+      totalChars: num(u.totalChars),
+      totalWords: num(u.totalWords),
+      contextTokens: num(u.contextTokens),
+      cumulativeTokens: num(u.cumulativeTokens),
+      avgDivisor: typeof u.avgDivisor === 'number' && u.avgDivisor > 0 ? u.avgDivisor : 3.5,
+    };
+  }
+
   return {
     connected: Boolean(src.connected),
     claudeReady: Boolean(src.claudeReady),
@@ -251,6 +267,7 @@ function sanitizeRemoteState(raw: unknown): RemoteClaudeState | null {
     convTitle: typeof src.convTitle === 'string' && src.convTitle.trim() ? src.convTitle.trim() : 'Claude',
     currentModel: typeof src.currentModel === 'string' && src.currentModel.trim() ? src.currentModel.trim() : null,
     currentEffort: typeof src.currentEffort === 'string' && src.currentEffort.trim() ? src.currentEffort.trim() : null,
+    usageStats,
     url: typeof src.url === 'string' ? src.url : '',
     streaming: Boolean(src.streaming),
     messages,
@@ -1160,6 +1177,15 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
         };
       }
 
+      if (
+        /^Inspecci[oó]n de pesta[ñn]a\b/i.test(raw) ||
+        /^Pesta[ñn]as abiertas en Chrome\b/i.test(raw) ||
+        /^Puntito rojo mostrado\b/i.test(raw)
+      ) {
+        const firstLine = raw.split('\n')[0] || 'Inspección de pestaña';
+        return { label: 'Navegador', body: `_${firstLine}_` };
+      }
+
       // Compactar salidas automáticas de comandos/delegación
       if (
         /^Comando ejecutado\b/i.test(raw) ||
@@ -1180,6 +1206,8 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
       .replace(/\[CTM:RUN[^\]]*\][\s\S]*?\[\/CTM:RUN\]/gi, '_(ejecutó comando en terminal)_')
       .replace(/\[CTM:DELEGATE[^\]]*\][\s\S]*?\[\/CTM:DELEGATE\]/gi, '_(delegó tarea al agente ACP)_')
       .replace(/\[CTM:SKILL[^\]]*\][\s\S]*?\[\/CTM:SKILL\]/gi, '_(cargó skill local)_')
+      .replace(/\[CTM:TAB[^\]]*\][\s\S]*?\[\/CTM:TAB\]/gi, '_(inspeccionó pestaña del navegador)_')
+      .replace(/\[CTM:POINT[^\]]*\][\s\S]*?\[\/CTM:POINT\]/gi, '_(señaló elemento en pantalla)_')
       .replace(/\n{3,}/g, '\n\n')
       .trim();
 

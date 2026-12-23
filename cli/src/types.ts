@@ -248,6 +248,17 @@ export interface ClaudeSessionTarget {
   updatedAt: string;
 }
 
+export interface ClaudeUsageEstimate {
+  totalMessages: number;
+  humanTurns: number;
+  assistantTurns: number;
+  totalChars: number;
+  totalWords: number;
+  contextTokens: number;
+  cumulativeTokens: number;
+  avgDivisor: number;
+}
+
 export interface RemoteClaudeState {
   connected: boolean;
   claudeReady: boolean;
@@ -255,6 +266,7 @@ export interface RemoteClaudeState {
   convTitle: string;
   currentModel?: string | null;
   currentEffort?: string | null;
+  usageStats?: ClaudeUsageEstimate | null;
   url: string;
   streaming: boolean;
   messages: RemoteClaudeMessage[];
