@@ -25,6 +25,7 @@
   const statusLine = document.getElementById('status-line');
 
   const registerSessionBtn = document.getElementById('register-session-btn');
+  const cleanLoginBtn = document.getElementById('clean-login-btn');
   const autoRotateToggle = document.getElementById('auto-rotate-toggle');
   const autoRotateState = document.getElementById('auto-rotate-state');
   const registerWarningBox = document.getElementById('register-warning-box');
@@ -406,6 +407,27 @@
           : 'Auto-cambio de cuenta desactivado',
         autoRotateToggle.checked ? 'ok' : 'warn',
       );
+    });
+  }
+
+  if (cleanLoginBtn) {
+    cleanLoginBtn.addEventListener('click', async () => {
+      cleanLoginBtn.disabled = true;
+      setStatus('Limpiando cookies locales (sin revocar sesiones guardadas)...', 'warn');
+      try {
+        const res = await sendBgMessage({
+          type: 'CTM_BG_ACCOUNTS_CLEAN_LOGIN',
+          tabId: activeClaudeTabId,
+        });
+        if (res.ok) {
+          renderSavedSessions(res.accounts || []);
+          setStatus('Listo: inicia sesión en claude.ai/login y pulsa "+ Registrar sesión" ✓', 'ok');
+        } else {
+          setStatus(res.error || 'No se pudo preparar el login limpio.', 'err');
+        }
+      } finally {
+        cleanLoginBtn.disabled = false;
+      }
     });
   }
 

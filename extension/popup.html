@@ -126,9 +126,14 @@
     <section class="card card--tight">
       <div class="card__head card__head--tight">
         <span class="card__title">Sesiones de Claude</span>
-        <button id="register-session-btn" type="button" class="btn btn--secondary btn--xs" title="Guardar la sesión actual de claude.ai para cambiar rápido sin cambiar de pestaña">
-          + Registrar sesión
-        </button>
+        <div class="bridge-controls">
+          <button id="clean-login-btn" type="button" class="btn btn--ghost btn--xs" title="Limpia cookies locales sin cerrar sesión en Anthropic (evita revocar cuentas ya guardadas) y abre claude.ai/login para agregar otra cuenta">
+            Login limpio
+          </button>
+          <button id="register-session-btn" type="button" class="btn btn--secondary btn--xs" title="Guardar la sesión actual de claude.ai para cambiar rápido sin cambiar de pestaña">
+            + Registrar sesión
+          </button>
+        </div>
       </div>
 
       <label class="option-row option-row--compact" style="margin-bottom: 6px;" title="Al agotar la cuota en una cuenta, cambia automáticamente a otra cuenta registrada, recarga la misma pestaña y traslada el chat (.md)">
@@ -147,7 +152,8 @@
       <div id="register-warning-box" class="session-warning" hidden>
         <div class="session-warning__title">⚠ Advertencia de seguridad</div>
         <p class="session-warning__text">
-          Al aceptar, se guardarán <strong>localmente en este navegador</strong> las cookies de sesión de tu cuenta actual de <code>claude.ai</code> para poder cambiar de cuenta automáticamente en la misma pestaña. Nunca se envían a servidores externos ni a la CLI, pero cualquiera con acceso a este perfil de Chrome podrá usarlas.
+          Al aceptar, se guardarán <strong>localmente en este navegador</strong> las cookies de sesión de tu cuenta actual de <code>claude.ai</code> para poder cambiar de cuenta automáticamente en la misma pestaña. Nunca se envían a servidores externos ni a la CLI, pero cualquiera con acceso a este perfil de Chrome podrá usarlas.<br />
+          <strong>Importante:</strong> para agregar otra cuenta después, usa <strong>Login limpio</strong> (no pulses «Cerrar sesión» en Claude porque eso invalida la cookie en el servidor).
         </p>
         <input
           id="register-session-label"
