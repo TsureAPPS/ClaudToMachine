@@ -230,6 +230,12 @@ export interface ClaudeModelsState {
   updatedAt: string | null;
 }
 
+export interface ClaudeRateLimitInfo {
+  reached: boolean;
+  message: string;
+  resetTime: string | null;
+}
+
 export interface ClaudeSessionTarget {
   sessionKey: string;
   clientId: string;
@@ -240,6 +246,7 @@ export interface ClaudeSessionTarget {
   convTitle: string;
   currentModel: string | null;
   currentEffort: string | null;
+  rateLimit?: ClaudeRateLimitInfo | null;
   url: string;
   claudeReady: boolean;
   streaming: boolean;
@@ -267,6 +274,7 @@ export interface RemoteClaudeState {
   currentModel?: string | null;
   currentEffort?: string | null;
   usageStats?: ClaudeUsageEstimate | null;
+  rateLimit?: ClaudeRateLimitInfo | null;
   url: string;
   streaming: boolean;
   messages: RemoteClaudeMessage[];

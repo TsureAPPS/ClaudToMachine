@@ -15,6 +15,7 @@ import {
   type ClaudeEffortOption,
   type ClaudeModelOption,
   type ClaudeModelsState,
+  type ClaudeRateLimitInfo,
   type ClaudeSessionTarget,
   type CommandJob,
   type ExecuteRequest,
@@ -56,6 +57,7 @@ interface RawBrowserTabSummary {
   convTitle: string;
   currentModel: string | null;
   currentEffort: string | null;
+  rateLimit: ClaudeRateLimitInfo | null;
   url: string;
   claudeReady: boolean;
   streaming: boolean;
@@ -216,6 +218,21 @@ function jsonResponse(
   });
 }
 
+function sanitizeRateLimit(raw: unknown): ClaudeRateLimitInfo | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  if (!r.reached) return null;
+  return {
+    reached: true,
+    message:
+      typeof r.message === 'string' && r.message.trim()
+        ? r.message.trim().slice(0, 220)
+        : 'Cuota de Claude agotada.',
+    resetTime:
+      typeof r.resetTime === 'string' && r.resetTime.trim() ? r.resetTime.trim() : null,
+  };
+}
+
 function sanitizeRemoteState(raw: unknown): RemoteClaudeState | null {
   if (!raw || typeof raw !== 'object') return null;
   const src = raw as Record<string, unknown>;
@@ -268,6 +285,7 @@ function sanitizeRemoteState(raw: unknown): RemoteClaudeState | null {
     currentModel: typeof src.currentModel === 'string' && src.currentModel.trim() ? src.currentModel.trim() : null,
     currentEffort: typeof src.currentEffort === 'string' && src.currentEffort.trim() ? src.currentEffort.trim() : null,
     usageStats,
+    rateLimit: sanitizeRateLimit(src.rateLimit),
     url: typeof src.url === 'string' ? src.url : '',
     streaming: Boolean(src.streaming),
     messages,
@@ -428,6 +446,7 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
           typeof obj.currentEffort === 'string' && obj.currentEffort.trim()
             ? obj.currentEffort.trim()
             : null,
+        rateLimit: sanitizeRateLimit(obj.rateLimit),
         url: typeof obj.url === 'string' ? obj.url : '',
         claudeReady: Boolean(obj.claudeReady),
         streaming: Boolean(obj.streaming),
@@ -463,6 +482,7 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
             convTitle: tab.convTitle,
             currentModel: tab.currentModel,
             currentEffort: tab.currentEffort,
+            rateLimit: tab.rateLimit,
             url: tab.url,
             claudeReady: tab.claudeReady,
             streaming: tab.streaming,
@@ -483,6 +503,7 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
           convTitle: client.lastState.convTitle,
           currentModel: client.lastState.currentModel ?? null,
           currentEffort: client.lastState.currentEffort ?? null,
+          rateLimit: client.lastState.rateLimit ?? null,
           url: client.lastState.url,
           claudeReady: client.lastState.claudeReady,
           streaming: client.lastState.streaming,

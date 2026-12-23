@@ -881,8 +881,11 @@ export function ClaudToMachineApp({
         setEffortPickerOpen(false);
         controller.requestRemoteSync();
         const sessions = snapshot.claudeSessions;
-        const otherIdx = sessions.findIndex((s) => s.sessionKey !== snapshot.activeSessionKey);
-        setSessionPickerIndex(otherIdx >= 0 ? otherIdx : 0);
+        const otherIdx = sessions.findIndex(
+          (s) => s.sessionKey !== snapshot.activeSessionKey && !s.rateLimit?.reached,
+        );
+        const anyOtherIdx = sessions.findIndex((s) => s.sessionKey !== snapshot.activeSessionKey);
+        setSessionPickerIndex(otherIdx >= 0 ? otherIdx : anyOtherIdx >= 0 ? anyOtherIdx : 0);
         setSessionPickerMode('transfer');
         setNotice(
           sessions.length > 1
@@ -1362,13 +1365,27 @@ export function ClaudToMachineApp({
       ? 12
       : 0;
 
+  const activeRateLimit = snapshot.remoteState?.rateLimit?.reached
+    ? snapshot.remoteState.rateLimit
+    : null;
+  const fallbackAvailableSession = useMemo(
+    () =>
+      snapshot.claudeSessions.find(
+        (s) => s.sessionKey !== snapshot.activeSessionKey && !s.rateLimit?.reached,
+      ) ?? null,
+    [snapshot.claudeSessions, snapshot.activeSessionKey],
+  );
+  const rateLimitBannerRows =
+    activeRateLimit && !activeAcpPerm && !hasAnyPendingApproval ? 3 : 0;
+
   const composerInputWidth = Math.max(20, contentWidth - 4);
   const composerInputRows = Math.max(1, Math.ceil((inputValue.length + 1) / composerInputWidth));
   const reservedRemoteRows =
     2 + // cabecera con borde inferior
     1 + // marginTop del área de conversación
     (activeAcpPerm || hasAnyPendingApproval ? 5 : 0) +
-    (snapshot.remoteState?.chainPausedReason === 'limit' && !hasAnyPendingApproval && !activeAcpPerm ? 2 : 0) +
+    rateLimitBannerRows +
+    (snapshot.remoteState?.chainPausedReason === 'limit' && !hasAnyPendingApproval && !activeAcpPerm && !activeRateLimit ? 2 : 0) +
     (remoteLoadingState ? 2 : 0) +
     slashPopupRows +
     modelPickerRows +
@@ -4271,12 +4288,25 @@ export function ClaudToMachineApp({
           ) : null}
         </Text>
         <Box gap={2} flexShrink={0}>
-          <Text color={claudeReady ? THEME.ok : claudeTabOpen ? THEME.warn : THEME.err}>
-            {claudeReady
-              ? `● ${truncateLine(snapshot.remoteState?.currentModel || snapshot.claudeModels.currentModel || 'Claude', 20)}`
-              : claudeTabOpen
-                ? '◐ Sin input'
-                : '○ Sin Claude'}
+          <Text
+            color={
+              activeRateLimit
+                ? THEME.err
+                : claudeReady
+                  ? THEME.ok
+                  : claudeTabOpen
+                    ? THEME.warn
+                    : THEME.err
+            }
+            bold={Boolean(activeRateLimit)}
+          >
+            {activeRateLimit
+              ? `⚠ Cuota${activeRateLimit.resetTime ? ` ${activeRateLimit.resetTime}` : ''}`
+              : claudeReady
+                ? `● ${truncateLine(snapshot.remoteState?.currentModel || snapshot.claudeModels.currentModel || 'Claude', 20)}`
+                : claudeTabOpen
+                  ? '◐ Sin input'
+                  : '○ Sin Claude'}
           </Text>
           {snapshot.claudeSessions.length > 1 ? (
             <Text color={THEME.ai}>
@@ -4467,6 +4497,38 @@ export function ClaudToMachineApp({
           </Text>
           <Text color={THEME.muted} wrap="truncate-end">
             <Text color={THEME.text}>←/→</Text> o <Text color={THEME.text}>↑/↓</Text> seleccionar  ·  <Text color={THEME.text}>enter</Text> confirmar  ·  <Text color={THEME.text}>pgup/dn</Text> scroll
+          </Text>
+        </Box>
+      ) : activeRateLimit ? (
+        <Box
+          marginTop={1}
+          borderStyle="bold"
+          borderLeft
+          borderTop={false}
+          borderRight={false}
+          borderBottom={false}
+          borderColor={THEME.err}
+          paddingLeft={2}
+          flexDirection="column"
+        >
+          <Text color={THEME.err} bold wrap="truncate-end">
+            ⚠ Cuota de Claude agotada{activeRateLimit.resetTime ? ` · vuelve a las ${activeRateLimit.resetTime}` : ''}{' '}
+            <Text color={THEME.muted} bold={false}>
+              ({truncateLine(activeRateLimit.message, Math.max(24, contentWidth - 46))})
+            </Text>
+          </Text>
+          <Text color={THEME.muted} wrap="truncate-end">
+            {fallbackAvailableSession ? (
+              <>
+                Otra cuenta lista: <Text color={THEME.ok} bold>[{fallbackAvailableSession.browserLabel}]</Text>{' '}
+                — escribe <Text color={THEME.accent} bold>/transfer</Text> para trasladar este chat (.md) ahora
+              </>
+            ) : (
+              <>
+                Abre otra cuenta en otro navegador/perfil con claude.ai y usa{' '}
+                <Text color={THEME.accent} bold>/transfer</Text> para migrar el chat (.md)
+              </>
+            )}
           </Text>
         </Box>
       ) : snapshot.remoteState?.chainPausedReason === 'limit' ? (
@@ -4798,8 +4860,23 @@ export function ClaudToMachineApp({
                           {truncateLine(`${modelPart}${msgPart}`, 28)}
                         </Text>
                       </Text>
-                      <Text color={isActive ? THEME.ok : THEME.muted} bold={isActive}>
-                        {isActive ? ' [ACTIVA]' : ses.claudeReady ? ' [lista]' : ' [sin input]'}
+                      <Text
+                        color={
+                          ses.rateLimit?.reached
+                            ? THEME.err
+                            : isActive
+                              ? THEME.ok
+                              : THEME.muted
+                        }
+                        bold={isActive || Boolean(ses.rateLimit?.reached)}
+                      >
+                        {ses.rateLimit?.reached
+                          ? ` [LÍMITE${ses.rateLimit.resetTime ? ` ${ses.rateLimit.resetTime}` : ''}]`
+                          : isActive
+                            ? ' [ACTIVA]'
+                            : ses.claudeReady
+                              ? ' [lista]'
+                              : ' [sin input]'}
                       </Text>
                     </Box>
                   );
@@ -4839,8 +4916,10 @@ export function ClaudToMachineApp({
               flexDirection="column"
             >
               <Box justifyContent="space-between">
-                <Text color={ctxColor} bold wrap="truncate-end">
-                  ◆ Consumo estimado (local){' '}
+                <Text color={activeRateLimit ? THEME.err : ctxColor} bold wrap="truncate-end">
+                  {activeRateLimit
+                    ? `⚠ Cuota agotada${activeRateLimit.resetTime ? ` · vuelve ${activeRateLimit.resetTime}` : ''}`
+                    : '◆ Consumo estimado (local)'}{' '}
                   <Text color={THEME.muted} bold={false}>
                     · {truncateLine(u.modelName, 24)} · Esfuerzo: {u.effortLabel} ({u.effortMultiplier}×)
                   </Text>

@@ -799,6 +799,7 @@ function buildClaudeTabsSummary() {
       convTitle: conv?.convTitle || kt.title || 'Chat de Claude',
       currentModel: conv?.currentModel || null,
       currentEffort: conv?.currentEffort || null,
+      rateLimit: conv?.rateLimit || null,
       url: st?.url || kt.url || '',
       claudeReady: Boolean(st ? st.editorReady : true),
       streaming: Boolean(st && st.streaming),
@@ -855,6 +856,7 @@ function buildRemoteClaudePayload() {
     currentModel: conv?.currentModel || null,
     currentEffort: conv?.currentEffort || null,
     usageStats: conv?.usageStats || null,
+    rateLimit: conv?.rateLimit || null,
     url: st?.url || '',
     streaming: Boolean(st && st.streaming),
     messages: Array.isArray(conv?.messages) ? conv.messages : [],
@@ -2978,10 +2980,29 @@ function syncProtocolBlocks(tabId, data, { editorReady = null, url = '' } = {}) 
         data.usageStats && typeof data.usageStats === 'object'
           ? data.usageStats
           : prevConv?.usageStats || null,
+      rateLimit:
+        data.rateLimit && typeof data.rateLimit === 'object'
+          ? data.rateLimit
+          : prevConv?.rateLimit || null,
       messages: Array.isArray(data.messages) ? data.messages : [],
     });
   }
   void ensureCliWebSocket();
+
+  // Si Claude alcanzó el límite de cuota en esta pestaña, no seguir enviando respuestas al input bloqueado
+  if (data.rateLimit && data.rateLimit.reached) {
+    abortBatchesForTab(
+      tabId,
+      st.currentConvKey || data.convId || `tab:${tabId}`,
+      `Cuota de Claude agotada${data.rateLimit.resetTime ? ` (vuelve ${data.rateLimit.resetTime})` : ''}.`,
+    );
+    emitStatus(
+      `Cuota de Claude agotada${data.rateLimit.resetTime ? ` · vuelve ${data.rateLimit.resetTime}` : ''}`,
+      'err',
+    );
+    broadcastState();
+    return;
+  }
 
   // Si la SPA de Claude está en plena transición entre dos chats (URL != data-conv-id), esperar a que estabilice
   if (data.transitioning) {

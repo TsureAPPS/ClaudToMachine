@@ -681,6 +681,66 @@
     return raw || 'Chat de Claude';
   }
 
+  function detectClaudeRateLimitFromDom() {
+    const blockedEl = document.querySelector('[data-composer-send-blocked]');
+    const rateLink = document.querySelector('[data-cds="Banner"] a[href*="from=ratelimit"]');
+    const bannerEl =
+      blockedEl?.closest('[data-cds="Banner"]') ||
+      rateLink?.closest('[data-cds="Banner"]') ||
+      blockedEl ||
+      null;
+
+    const dialogs = Array.from(
+      document.querySelectorAll('[role="dialog"][data-cds="Dialog"], [role="dialog"][data-open]'),
+    );
+    const limitDialog =
+      dialogs.find((dlg) => {
+        const txt = (dlg.textContent || '').replace(/\s+/g, ' ').trim();
+        return /(?:vuelven a las|se ha quedado sin mensajes|sigue chateando con claude pro|free messages?.*reset|usage limit|message limit)/i.test(
+          txt,
+        );
+      }) || null;
+
+    if (!bannerEl && !limitDialog) {
+      return { reached: false, message: '', resetTime: null, hasDialog: false };
+    }
+
+    const extractResetTime = (text) => {
+      const m = String(text || '').match(
+        /(?:hasta las|vuelven a las|until|resets?(?:\s+at)?|available\s+at)\s+([0-9]{1,2}:[0-9]{2}(?:\s*(?:AM|PM|a\.?\s*m\.?|p\.?\s*m\.?))?)/i,
+      );
+      return m ? m[1].trim() : null;
+    };
+
+    const rawBannerText = bannerEl
+      ? (bannerEl.textContent || '')
+          .replace(/\(se abre en una nueva pesta[ñn]a\)/gi, '')
+          .replace(/Mejorar plan/gi, '')
+          .replace(/Upgrade(?: plan)?/gi, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+      : '';
+
+    const rawDialogPara = limitDialog
+      ? (limitDialog.querySelector('p')?.textContent || limitDialog.textContent || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+      : '';
+
+    const message = (rawBannerText || rawDialogPara || 'Límite de mensajes de Claude alcanzado.').slice(
+      0,
+      200,
+    );
+    const resetTime = extractResetTime(rawBannerText) || extractResetTime(rawDialogPara);
+
+    return {
+      reached: true,
+      message,
+      resetTime,
+      hasDialog: Boolean(limitDialog),
+    };
+  }
+
   function extractClaudeCodeBlocks(scope = 'latest') {
     const chatColumn = document.querySelector('main[data-testid="chat-column"]');
     const domConvId = chatColumn?.getAttribute('data-conv-id') || null;
@@ -698,6 +758,7 @@
 
     if (assistantNodes.length === 0) {
       const currentModelInfo = readCurrentModelFromDom();
+      const rateLimit = detectClaudeRateLimitFromDom();
       return {
         ok: true,
         convId,
@@ -709,6 +770,7 @@
         currentEffort: currentModelInfo.effort || null,
         lastMessageRole,
         usageStats,
+        rateLimit,
         totalMessages: 0,
         humanMessageCount,
         streaming: false,
@@ -952,6 +1014,7 @@
     }
 
     const currentModelInfo = readCurrentModelFromDom();
+    const rateLimit = detectClaudeRateLimitFromDom();
 
     return {
       ok: true,
@@ -964,6 +1027,7 @@
       currentEffort: currentModelInfo.effort || null,
       lastMessageRole,
       usageStats,
+      rateLimit,
       totalMessages: assistantNodes.length,
       humanMessageCount,
       streaming: anyStreaming,
@@ -1658,9 +1722,10 @@
     const contextLimit = 200_000;
     const contextPct = Math.min(100, (stats.contextTokens / contextLimit) * 100);
     const weightedTokens = Math.round(stats.cumulativeTokens * modelWeight * effortMult);
+    const rateLimit = data?.rateLimit && data.rateLimit.reached ? data.rateLimit : null;
     const isLight = detectClaudeTheme() === 'light';
 
-    const renderKey = `${isLight ? 'L' : 'D'}|${stats.contextTokens}|${stats.cumulativeTokens}|${stats.totalMessages}|${rawModel}|${effortLabel}`;
+    const renderKey = `${isLight ? 'L' : 'D'}|${stats.contextTokens}|${stats.cumulativeTokens}|${stats.totalMessages}|${rawModel}|${effortLabel}|${rateLimit ? rateLimit.resetTime || '1' : '0'}`;
     let host = document.getElementById(USAGE_BAR_HOST_ID);
     const alreadyMountedRight =
       host && host.parentElement === anchor.parent && anchor.before.nextSibling === host;
@@ -1682,7 +1747,7 @@
 
     const shadow = host.shadowRoot || host.attachShadow({ mode: 'open' });
     const barColor =
-      contextPct >= 65
+      rateLimit || contextPct >= 65
         ? '#ef4444'
         : contextPct >= 30 || effortMult >= 4
           ? '#eab308'
@@ -1693,15 +1758,25 @@
     const textMuted = isLight ? '#6b675e' : '#9c988e';
     const textStrong = isLight ? '#2c2a26' : '#dedbd2';
     const warnColor = isLight ? '#b45309' : '#facc15';
-    const pillBg = isLight ? 'rgba(31, 30, 27, 0.05)' : 'rgba(255, 255, 255, 0.06)';
+    const errColor = isLight ? '#b91c1c' : '#f87171';
+    const pillBg = rateLimit
+      ? isLight
+        ? 'rgba(239, 68, 68, 0.12)'
+        : 'rgba(239, 68, 68, 0.2)'
+      : isLight
+        ? 'rgba(31, 30, 27, 0.05)'
+        : 'rgba(255, 255, 255, 0.06)';
 
     const tooltip = [
+      rateLimit ? `⚠ CUOTA ALCANZADA: ${rateLimit.message}` : null,
       `Estimado local sobre texto visible (${stats.humanTurns} tú / ${stats.assistantTurns} Claude)`,
       `Palabras: ${stats.totalWords.toLocaleString('es-ES')} · Caracteres: ${stats.totalChars.toLocaleString('es-ES')} (÷${stats.avgDivisor})`,
       `Contexto: ~${stats.contextTokens.toLocaleString('es-ES')} / 200,000 tokens (${contextPct.toFixed(1)}%)`,
       `Acumulado (re-lectura por turno): ~${stats.cumulativeTokens.toLocaleString('es-ES')} tokens · Peso equiv. (${rawModel}): ~${weightedTokens.toLocaleString('es-ES')}`,
       'Nota: no incluye razonamiento oculto ni cuota exacta de tu cuenta.',
-    ].join('\n');
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     shadow.innerHTML = `
       <style>
@@ -1739,7 +1814,7 @@
         }
         .ctm-u-fill {
           height: 100%;
-          width: ${Math.max(stats.totalMessages > 0 ? 2 : 0, Math.min(100, Number(contextPct.toFixed(1))))}%;
+          width: ${rateLimit ? 100 : Math.max(stats.totalMessages > 0 ? 2 : 0, Math.min(100, Number(contextPct.toFixed(1))))}%;
           background: ${barColor};
           border-radius: 999px;
           transition: width 0.25s ease, background-color 0.25s ease;
@@ -1753,8 +1828,8 @@
           padding: 1px 6px;
           border-radius: 999px;
           background: ${pillBg};
-          color: ${effortMult >= 2.2 ? warnColor : textMuted};
-          font-weight: ${effortMult >= 2.2 ? '600' : '500'};
+          color: ${rateLimit ? errColor : effortMult >= 2.2 ? warnColor : textMuted};
+          font-weight: ${rateLimit || effortMult >= 2.2 ? '600' : '500'};
           font-variant-numeric: tabular-nums;
         }
       </style>
@@ -1766,8 +1841,11 @@
         <div class="ctm-u-right">
           <span>Acum <span class="ctm-u-strong">~${formatCompactTokWeb(stats.cumulativeTokens)}</span></span>
           <span>·</span>
-          <span>Próx <span class="ctm-u-strong">~${formatCompactTokWeb(stats.contextTokens)}</span></span>
-          <span class="ctm-u-pill">${effortMult >= 4 ? '⚠ ' : ''}${effortLabel} ${effortMult}×</span>
+          ${
+            rateLimit
+              ? `<span class="ctm-u-pill">⚠ Cuota agotada${rateLimit.resetTime ? ` · vuelve ${rateLimit.resetTime}` : ''}</span>`
+              : `<span>Próx <span class="ctm-u-strong">~${formatCompactTokWeb(stats.contextTokens)}</span></span><span class="ctm-u-pill">${effortMult >= 4 ? '⚠ ' : ''}${effortLabel} ${effortMult}×</span>`
+          }
         </div>
       </div>
     `;
@@ -2187,6 +2265,16 @@
     }
 
     if (message.type === 'CLAUDE_INSERT_TEXT') {
+      const rateLimit = detectClaudeRateLimitFromDom();
+      if (rateLimit.reached) {
+        sendResponse({
+          ok: false,
+          sent: false,
+          rateLimited: true,
+          error: `Cuota de Claude agotada${rateLimit.resetTime ? ` (vuelve a las ${rateLimit.resetTime})` : ''}. Usa /transfer para migrar el chat (.md) a otra sesión.`,
+        });
+        return;
+      }
       const text = typeof message.text === 'string' ? message.text : '';
       if (!text.trim()) {
         sendResponse({ ok: false, error: 'El texto a insertar está vacío.' });
@@ -2249,6 +2337,8 @@
       convId: data.convId || null,
       convTitle: data.convTitle || '',
       currentModel: data.currentModel || '',
+      rateLimitReached: Boolean(data.rateLimit?.reached),
+      rateLimitReset: data.rateLimit?.resetTime || '',
       totalMessages: data.totalMessages || 0,
       humanMessageCount: data.humanMessageCount || 0,
       streaming: Boolean(data.streaming),
