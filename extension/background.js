@@ -701,6 +701,139 @@ function buildExtensionHandoffMarkdown({ convTitle, fromLabel, currentModel, mes
   };
 }
 
+const RATE_LIMIT_SUMMARY_PROVIDERS = [
+  {
+    name: 'OVHcloud · DeepSeek-V4.1-Flash',
+    url: 'https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions',
+    model: 'DeepSeek-V4.1-Flash-1017',
+  },
+  {
+    name: 'OVHcloud · Llama-3.3-70B',
+    url: 'https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions',
+    model: 'Meta-Llama-3_3-70B-Instruct',
+  },
+  {
+    name: 'Kilo · Solar-Mini-Free',
+    url: 'https://api.kilo.ai/api/gateway/chat/completions',
+    model: 'upstage/solar-mini-4-5-free',
+  },
+  {
+    name: 'OVHcloud · Mistral-Small-24B',
+    url: 'https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions',
+    model: 'Mistral-Small-3.2-24B-Instruct-2506',
+  },
+];
+
+async function summarizeHandoffForRateLimit({
+  convTitle,
+  fromLabel,
+  currentModel,
+  rawMarkdown,
+  includedTurns,
+  lastUserMessage,
+}) {
+  // Solo comprimir con IA cuando el historial es suficientemente largo para ahorrar tokens de verdad
+  if (!rawMarkdown || rawMarkdown.length < 1100 || includedTurns < 2) {
+    return { ok: false, reason: 'short_history' };
+  }
+
+  const inputTranscript = rawMarkdown.slice(0, 20_000);
+  const systemPrompt =
+    'Eres un compresor técnico de contexto para traspasar una sesión entre dos cuentas de Claude. ' +
+    'Tu objetivo es reducir al máximo los tokens manteniendo el 100% de la información accionable. ' +
+    'Responde SOLO con el resumen en Markdown limpio en español (sin saludos ni bloques ```markdown envolventes). ' +
+    'Estructura obligatoria y concisa:\n' +
+    '## Objetivo\n' +
+    '## Hecho hasta ahora (archivos, rutas exactas, comandos, decisiones)\n' +
+    '## Pendiente inmediato y contexto clave\n' +
+    'Reglas: preserva rutas de archivos, nombres de funciones, errores exactos y valores críticos; elimina charla redundante; máximo 450 palabras.';
+
+  const userPrompt = `Comprime esta conversación para continuar en otra cuenta de Claude con el mínimo de tokens:\n\n${inputTranscript}`;
+
+  for (const provider of RATE_LIMIT_SUMMARY_PROVIDERS) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12_000);
+    try {
+      const res = await fetch(provider.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: provider.model,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          max_tokens: 900,
+          temperature: 0.2,
+        }),
+        signal: controller.signal,
+      });
+
+      if (!res.ok) continue;
+      const data = await res.json().catch(() => null);
+      let content = String(data?.choices?.[0]?.message?.content || '').trim();
+      if (!content || content.length < 60) continue;
+
+      // Limpiar si el modelo envolvió todo en ```markdown ... ```
+      content = content
+        .replace(/^```(?:markdown|md)?\s*\r?\n/i, '')
+        .replace(/\r?\n```\s*$/, '')
+        .trim();
+
+      // Verificar que realmente ahorró espacio respecto al original
+      if (content.length >= rawMarkdown.length * 0.92) continue;
+
+      const savedPct = Math.max(
+        1,
+        Math.round((1 - content.length / Math.max(1, rawMarkdown.length)) * 100),
+      );
+      const nowStr = new Date().toLocaleString('es-ES', { hour12: false });
+      const lines = [
+        '# Contexto comprimido automáticamente (límite de cuota alcanzado)',
+        '',
+        `- **Conversación origen:** ${convTitle || 'Chat de Claude'}`,
+        `- **Cuenta origen:** ${fromLabel || 'Cuenta anterior'}${currentModel ? ` (${currentModel})` : ''}`,
+        `- **Compresión IA:** ${rawMarkdown.length.toLocaleString('es-ES')} → ${content.length.toLocaleString('es-ES')} chars (~${savedPct}% menos tokens · ${provider.name})`,
+        `- **Fecha de traslado:** ${nowStr}`,
+        '',
+        '---',
+        '',
+        content,
+      ];
+
+      if (lastUserMessage && !content.includes(lastUserMessage.slice(0, 60))) {
+        lines.push(
+          '',
+          '### Última instrucción literal del usuario',
+          lastUserMessage.slice(0, 800),
+        );
+      }
+
+      lines.push(
+        '',
+        '---',
+        '',
+        '## Continuidad',
+        'La cuenta anterior alcanzó su límite de cuota y el puente cambió automáticamente a esta cuenta con el historial resumido para ahorrar tokens. Continúa directamente desde el punto pendiente sin repetir trabajo ya hecho. Confirma brevemente en una frase que recibiste el contexto y sigue adelante.',
+      );
+
+      return {
+        ok: true,
+        provider: provider.name,
+        model: provider.model,
+        savedPct,
+        markdown: lines.join('\n'),
+      };
+    } catch {
+      // Probar siguiente proveedor anónimo
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return { ok: false, reason: 'all_providers_failed' };
+}
+
 function notifyCliAutoRotateEvent(payload) {
   if (cliWs && cliWs.readyState === WebSocket.OPEN) {
     try {
@@ -1080,26 +1213,75 @@ async function handleAutoRotateOnRateLimit(tabId, data) {
         : Array.isArray(conv?.messages)
           ? conv.messages
           : [];
+    const convTitle = data?.convTitle || conv?.convTitle || 'Chat de Claude';
+    const currentModel = data?.currentModel || conv?.currentModel || null;
+
     const compiled = buildExtensionHandoffMarkdown({
-      convTitle: data?.convTitle || conv?.convTitle || 'Chat de Claude',
+      convTitle,
       fromLabel,
-      currentModel: data?.currentModel || conv?.currentModel || null,
+      currentModel,
       messages,
     });
 
+    // Compresión exclusiva del flujo automático por límite de cuota (IA anónima sin cuenta)
+    let finalHandoffMarkdown = compiled.markdown;
+    let summaryProvider = '';
+    let summarySavedPct = 0;
+
+    if (compiled.markdown) {
+      const lastHumanMsg = [...messages]
+        .reverse()
+        .find((m) => m.role === 'human' && cleanMessageForExtensionHandoff(m)?.label === 'Usuario');
+      const lastUserLiteral = lastHumanMsg
+        ? cleanMessageForExtensionHandoff(lastHumanMsg)?.body || ''
+        : '';
+
+      emitStatus('Cuota agotada → comprimiendo historial con IA gratuita...', 'warn');
+      notifyCliAutoRotateEvent({
+        status: 'starting',
+        fromLabel,
+        toLabel: candidates[0]?.label || '',
+        resetTime,
+        messageCount: compiled.includedTurns,
+        summarizing: true,
+      });
+
+      const summarized = await summarizeHandoffForRateLimit({
+        convTitle,
+        fromLabel,
+        currentModel,
+        rawMarkdown: compiled.markdown,
+        includedTurns: compiled.includedTurns,
+        lastUserMessage: lastUserLiteral,
+      });
+
+      if (summarized.ok && summarized.markdown) {
+        finalHandoffMarkdown = summarized.markdown;
+        summaryProvider = summarized.provider;
+        summarySavedPct = summarized.savedPct;
+      }
+    }
+
     for (const candidate of candidates) {
-      emitStatus(`Cuota agotada → cambiando automáticamente a "${candidate.label}"...`, 'warn');
+      emitStatus(
+        summaryProvider
+          ? `Cambiando a "${candidate.label}" (contexto -${summarySavedPct}% tokens)...`
+          : `Cuota agotada → cambiando automáticamente a "${candidate.label}"...`,
+        'warn',
+      );
       notifyCliAutoRotateEvent({
         status: 'starting',
         fromLabel,
         toLabel: candidate.label,
         resetTime,
         messageCount: compiled.includedTurns,
+        summaryProvider,
+        summarySavedPct,
       });
 
       const res = await switchSavedClaudeAccount(candidate.id, {
         targetTabId: tabId,
-        transferMarkdown: compiled.markdown,
+        transferMarkdown: finalHandoffMarkdown,
         autoSend: true,
         prependProtocol: true,
         checkLimitAfterReload: true,
@@ -1112,9 +1294,12 @@ async function handleAutoRotateOnRateLimit(tabId, data) {
 
       if (res.ok) {
         lastAutoRotateAt = Date.now();
+        const compNote = summaryProvider
+          ? ` · -${summarySavedPct}% tokens (${summaryProvider})`
+          : '';
         emitStatus(
           res.transferred
-            ? `Cambio automático → "${candidate.label}" (chat trasladado ✓)`
+            ? `Cambio automático → "${candidate.label}" (chat trasladado${compNote} ✓)`
             : `Cambio automático → "${candidate.label}" ✓`,
           'ok',
         );
@@ -1124,6 +1309,8 @@ async function handleAutoRotateOnRateLimit(tabId, data) {
           toLabel: candidate.label,
           transferred: Boolean(res.transferred),
           messageCount: compiled.includedTurns,
+          summaryProvider,
+          summarySavedPct,
           transferError: res.transferError || '',
           accounts: res.accounts || cachedPublicSavedAccounts,
         });

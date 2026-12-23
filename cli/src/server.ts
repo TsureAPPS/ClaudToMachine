@@ -2225,12 +2225,23 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
           const toLabel = typeof msg.toLabel === 'string' ? msg.toLabel : '';
           const turns = typeof msg.messageCount === 'number' ? msg.messageCount : 0;
           const resetTime = typeof msg.resetTime === 'string' && msg.resetTime ? msg.resetTime : '';
+          const summaryProvider =
+            typeof msg.summaryProvider === 'string' && msg.summaryProvider ? msg.summaryProvider : '';
+          const summarySavedPct =
+            typeof msg.summarySavedPct === 'number' && msg.summarySavedPct > 0
+              ? msg.summarySavedPct
+              : 0;
+          const compTag = summaryProvider
+            ? ` (-${summarySavedPct}% tokens vía ${summaryProvider})`
+            : '';
           let message = '';
           if (st === 'starting') {
-            message = `Cuota agotada en "${fromLabel}" → cambiando automáticamente a "${toLabel}" y trasladando chat (${turns} turnos)...`;
+            message = msg.summarizing
+              ? `Cuota agotada en "${fromLabel}" → comprimiendo historial (${turns} turnos) con IA gratuita...`
+              : `Cuota agotada en "${fromLabel}" → cambiando automáticamente a "${toLabel}"${compTag}...`;
           } else if (st === 'completed') {
             message = msg.transferred
-              ? `✓ Cambio automático completado: "${fromLabel}" → "${toLabel}" (chat trasladado en la misma pestaña)`
+              ? `✓ Cambio automático: "${fromLabel}" → "${toLabel}" (chat trasladado${compTag})`
               : `✓ Cuenta cambiada automáticamente a "${toLabel}"${typeof msg.transferError === 'string' && msg.transferError ? ` (${msg.transferError})` : ''}`;
           } else if (st === 'all_exhausted') {
             message = `Todas las cuentas guardadas están en límite de cuota${resetTime ? ` (próximo reinicio ~${resetTime})` : ''}.`;
