@@ -54,10 +54,21 @@ const tabConversations = new Map(); // tabId -> { convTitle, currentModel, curre
 
 // Identidad de perfil/navegador y soporte multi-ventana/multi-pestaña
 const CLIENT_ID_STORAGE_KEY = 'ctm_client_id_v1';
+const SAVED_ACCOUNTS_STORAGE_KEY = 'ctm_saved_accounts_v1';
+const IGNORED_CLAUDE_COOKIES = new Set([
+  '__cf_bm',
+  'cf_clearance',
+  '_cfuvid',
+  'cf_chl_rc_m',
+  'cf_chl_rc_ni',
+]);
 let extensionClientId = '';
 let cliPinnedTabId = null;
 let lastInspectedBrowserTabId = null;
 let knownClaudeTabs = []; // Array<{ tabId, windowId, title, url, active }>
+let cachedPublicSavedAccounts = []; // Metadata pública sin cookies (para CLI/TUI)
+let autoRotateInFlight = false;
+let lastAutoRotateAt = 0;
 
 // WebSocket hacia la CLI local (modo Remote Web bidireccional)
 const KEEPALIVE_ALARM_NAME = 'ctm-keepalive';
@@ -435,6 +446,701 @@ function ensureKeepaliveAlarm(active) {
     }
   } catch {
     // Ignorar
+  }
+}
+
+async function computeSessionFingerprint(value) {
+  const str = String(value || '');
+  if (!str) return '';
+  try {
+    if (typeof crypto !== 'undefined' && crypto.subtle) {
+      const buf = new TextEncoder().encode(str);
+      const digest = await crypto.subtle.digest('SHA-256', buf);
+      const hex = Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+      return hex.slice(0, 16);
+    }
+  } catch {
+    // Fallback determinístico si subtle no está disponible
+  }
+  let hash = 2166136261;
+  for (let i = 0; i < str.length; i += 1) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `fnv_${(hash >>> 0).toString(16)}`;
+}
+
+async function getClaudeAuthCookies() {
+  if (!chrome?.cookies?.getAll) {
+    throw new Error('Permiso "cookies" no disponible en la extensión. Recárgala en chrome://extensions.');
+  }
+  const [byDomain, byUrl] = await Promise.all([
+    chrome.cookies.getAll({ domain: 'claude.ai' }),
+    chrome.cookies.getAll({ url: 'https://claude.ai/' }),
+  ]);
+  const map = new Map();
+  for (const c of [...byDomain, ...byUrl]) {
+    if (!c || !c.name) continue;
+    if (IGNORED_CLAUDE_COOKIES.has(c.name)) continue;
+    const key = `${c.storeId || '0'}|${c.domain}|${c.path}|${c.name}`;
+    if (!map.has(key)) {
+      map.set(key, {
+        name: c.name,
+        value: c.value,
+        domain: c.domain,
+        hostOnly: Boolean(c.hostOnly),
+        path: c.path || '/',
+        secure: Boolean(c.secure),
+        httpOnly: Boolean(c.httpOnly),
+        sameSite: c.sameSite || 'unspecified',
+        session: Boolean(c.session),
+        expirationDate: typeof c.expirationDate === 'number' ? c.expirationDate : null,
+        storeId: c.storeId || undefined,
+      });
+    }
+  }
+  return Array.from(map.values());
+}
+
+async function getCurrentSessionKeyFingerprint() {
+  try {
+    const cookies = await getClaudeAuthCookies();
+    const sk = cookies.find((c) => c.name === 'sessionKey');
+    if (!sk || !sk.value) return '';
+    return await computeSessionFingerprint(sk.value);
+  } catch {
+    return '';
+  }
+}
+
+async function loadSavedAccountsRaw() {
+  try {
+    if (chrome?.storage?.local) {
+      const data = await chrome.storage.local.get(SAVED_ACCOUNTS_STORAGE_KEY);
+      const list = data?.[SAVED_ACCOUNTS_STORAGE_KEY];
+      return Array.isArray(list) ? list : [];
+    }
+  } catch {
+    // Ignorar
+  }
+  return [];
+}
+
+async function saveSavedAccountsRaw(list) {
+  if (chrome?.storage?.local) {
+    await chrome.storage.local.set({ [SAVED_ACCOUNTS_STORAGE_KEY]: list });
+  }
+}
+
+function parseResetTimeToEpochMs(resetTimeStr) {
+  const now = Date.now();
+  const fallback = now + 30 * 60_000;
+  const raw = String(resetTimeStr || '').trim();
+  if (!raw) return fallback;
+
+  const m = raw.match(/^(\d{1,2}):(\d{2})(?:\s*(am|pm|a\.?\s*m\.?|p\.?\s*m\.?))?$/i);
+  if (!m) return fallback;
+
+  let hours = Number.parseInt(m[1], 10);
+  const mins = Number.parseInt(m[2], 10);
+  const meridiem = (m[3] || '').toLowerCase().replace(/[\s.]/g, '');
+  if (!Number.isFinite(hours) || !Number.isFinite(mins) || mins > 59) return fallback;
+
+  if (meridiem === 'pm' && hours < 12) hours += 12;
+  if (meridiem === 'am' && hours === 12) hours = 0;
+  if (hours > 23) return fallback;
+
+  const target = new Date(now);
+  target.setHours(hours, mins, 0, 0);
+  if (target.getTime() <= now + 60_000) {
+    target.setDate(target.getDate() + 1);
+  }
+  const diff = target.getTime() - now;
+  if (diff < 60_000 || diff > 18 * 60 * 60_000) return fallback;
+  return target.getTime();
+}
+
+async function markAccountRateLimited(idOrFingerprint, rateLimit) {
+  if (!idOrFingerprint) return null;
+  const accounts = await loadSavedAccountsRaw();
+  const acc = accounts.find(
+    (a) => a.id === idOrFingerprint || a.fingerprint === idOrFingerprint,
+  );
+  if (!acc) return null;
+  acc.rateLimitedUntilMs = parseResetTimeToEpochMs(rateLimit?.resetTime);
+  acc.rateLimitReset = rateLimit?.resetTime || '';
+  await saveSavedAccountsRaw(accounts);
+  await refreshPublicSavedAccounts();
+  return acc;
+}
+
+async function clearAccountRateLimit(accountId) {
+  const accounts = await loadSavedAccountsRaw();
+  const acc = accounts.find((a) => a.id === accountId);
+  if (!acc) return;
+  if (acc.rateLimitedUntilMs || acc.rateLimitReset) {
+    delete acc.rateLimitedUntilMs;
+    delete acc.rateLimitReset;
+    await saveSavedAccountsRaw(accounts);
+    await refreshPublicSavedAccounts();
+  }
+}
+
+function cleanMessageForExtensionHandoff(msg) {
+  const raw = String(msg?.text || '').trim();
+  if (!raw) return null;
+
+  if (msg.role === 'human') {
+    const marker =
+      'Primera instrucción del usuario (actúa directamente siguiendo el protocolo anterior, sin repetir las reglas):';
+    const markerIdx = raw.indexOf(marker);
+    if (markerIdx >= 0) {
+      const cleanUser = raw.slice(markerIdx + marker.length).trim();
+      return cleanUser ? { label: 'Usuario', body: cleanUser } : null;
+    }
+    if (
+      raw.startsWith('Estás conectado a mi máquina mediante el puente local ClaudToMachine.') &&
+      raw.includes('Confirma brevemente en una frase que entendiste el protocolo')
+    ) {
+      return null;
+    }
+    const skillMatch = raw.match(/^Skill cargada:\s*([^\n(]+)/i);
+    if (skillMatch) {
+      return {
+        label: 'Sistema (Skill)',
+        body: `_Skill cargada en la sesión anterior: \`${skillMatch[1].trim()}\`_`,
+      };
+    }
+    if (
+      /^Inspecci[oó]n de pesta[ñn]a\b/i.test(raw) ||
+      /^Pesta[ñn]as abiertas en Chrome\b/i.test(raw) ||
+      /^Puntito rojo mostrado\b/i.test(raw)
+    ) {
+      return { label: 'Navegador', body: `_${raw.split('\n')[0]}_` };
+    }
+    if (
+      /^Comando ejecutado\b/i.test(raw) ||
+      /^Resultados del lote\b/i.test(raw) ||
+      /^Resultado del agente delegado\b/i.test(raw) ||
+      /^Comando agot[oó] el tiempo l[ií]mite/i.test(raw)
+    ) {
+      const compact =
+        raw.length > 1400 ? `${raw.slice(0, 1400).trimEnd()}\n... [salida resumida]` : raw;
+      return { label: 'Resultado local', body: compact };
+    }
+    return { label: 'Usuario', body: raw.slice(0, 4000) };
+  }
+
+  let cleaned = raw
+    .replace(/\[CTM:RUN[^\]]*\][\s\S]*?\[\/CTM:RUN\]/gi, '_(ejecutó comando en terminal)_')
+    .replace(/\[CTM:DELEGATE[^\]]*\][\s\S]*?\[\/CTM:DELEGATE\]/gi, '_(delegó tarea al agente ACP)_')
+    .replace(/\[CTM:SKILL[^\]]*\][\s\S]*?\[\/CTM:SKILL\]/gi, '_(cargó skill local)_')
+    .replace(/\[CTM:TAB[^\]]*\][\s\S]*?\[\/CTM:TAB\]/gi, '_(inspeccionó pestaña del navegador)_')
+    .replace(/\[CTM:POINT[^\]]*\][\s\S]*?\[\/CTM:POINT\]/gi, '_(señaló elemento en pantalla)_')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  if (!cleaned) return null;
+  if (cleaned.length > 4500) {
+    cleaned = `${cleaned.slice(0, 4500).trimEnd()}\n... [respuesta resumida]`;
+  }
+  return { label: 'Claude', body: cleaned };
+}
+
+function buildExtensionHandoffMarkdown({ convTitle, fromLabel, currentModel, messages }) {
+  const MAX_MD_CHARS = 22_000;
+  const entries = [];
+  for (const msg of Array.isArray(messages) ? messages : []) {
+    const cleaned = cleanMessageForExtensionHandoff(msg);
+    if (cleaned) entries.push(cleaned);
+  }
+  if (entries.length === 0) return { markdown: '', includedTurns: 0 };
+
+  const chosen = [];
+  let usedChars = 0;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const item = entries[i];
+    const cost = item.body.length + 40;
+    if (chosen.length > 0 && usedChars + cost > MAX_MD_CHARS) break;
+    chosen.unshift(item);
+    usedChars += cost;
+  }
+
+  const omitted = entries.length - chosen.length;
+  const nowStr = new Date().toLocaleString('es-ES', { hour12: false });
+  const lines = [
+    '# Contexto trasladado automáticamente (límite de cuota alcanzado)',
+    '',
+    `- **Conversación origen:** ${convTitle || 'Chat de Claude'}`,
+    `- **Cuenta origen:** ${fromLabel || 'Cuenta anterior'}${currentModel ? ` (${currentModel})` : ''}`,
+    `- **Fecha de traslado:** ${nowStr}`,
+    `- **Turnos incluidos:** ${chosen.length}${omitted > 0 ? ` (${omitted} turnos antiguos omitidos por tamaño)` : ''}`,
+    '',
+    '---',
+    '',
+    '## Resumen cronológico de la conversación',
+    '',
+  ];
+
+  chosen.forEach((item, idx) => {
+    lines.push(`### ${idx + 1}. ${item.label}`, '', item.body, '');
+  });
+
+  lines.push(
+    '---',
+    '',
+    '## Continuidad',
+    'La cuenta anterior alcanzó su límite de cuota y el puente cambió automáticamente a esta cuenta. Retoma la tarea exactamente donde quedó, respetando todo lo ya avanzado sin repetir trabajo hecho. Confirma brevemente en una frase que recibiste el contexto y continúa.',
+  );
+
+  return {
+    markdown: lines.join('\n'),
+    includedTurns: chosen.length,
+  };
+}
+
+function notifyCliAutoRotateEvent(payload) {
+  if (cliWs && cliWs.readyState === WebSocket.OPEN) {
+    try {
+      cliWs.send(JSON.stringify({ type: 'remote_auto_rotate_event', ...payload }));
+    } catch {
+      // Ignorar
+    }
+  }
+}
+
+async function refreshPublicSavedAccounts() {
+  const [accounts, activeFp] = await Promise.all([
+    loadSavedAccountsRaw(),
+    getCurrentSessionKeyFingerprint(),
+  ]);
+  const now = Date.now();
+  let mutated = false;
+  for (const acc of accounts) {
+    if (typeof acc.rateLimitedUntilMs === 'number' && acc.rateLimitedUntilMs <= now) {
+      delete acc.rateLimitedUntilMs;
+      delete acc.rateLimitReset;
+      mutated = true;
+    }
+  }
+  if (mutated) {
+    await saveSavedAccountsRaw(accounts);
+  }
+  cachedPublicSavedAccounts = accounts.map((acc) => {
+    const isLimited = typeof acc.rateLimitedUntilMs === 'number' && acc.rateLimitedUntilMs > now;
+    return {
+      id: acc.id,
+      label: acc.label || 'Cuenta Claude',
+      plan: acc.plan || '',
+      cookieCount: Array.isArray(acc.cookies) ? acc.cookies.length : 0,
+      isActive: Boolean(activeFp && acc.fingerprint && acc.fingerprint === activeFp),
+      rateLimited: isLimited,
+      rateLimitReset: isLimited ? acc.rateLimitReset || null : null,
+      rateLimitedUntil: isLimited ? new Date(acc.rateLimitedUntilMs).toISOString() : null,
+      savedAt: acc.savedAt || '',
+    };
+  });
+  return cachedPublicSavedAccounts;
+}
+
+async function registerCurrentClaudeAccount({ customLabel = '' } = {}) {
+  const cookies = await getClaudeAuthCookies();
+  const sessionCookie = cookies.find((c) => c.name === 'sessionKey' && c.value);
+  if (!sessionCookie) {
+    return {
+      ok: false,
+      error: 'No se encontró una sesión activa (sessionKey) en claude.ai. Inicia sesión primero.',
+    };
+  }
+
+  const fingerprint = await computeSessionFingerprint(sessionCookie.value);
+  let detectedName = '';
+  let detectedPlan = '';
+
+  const claudeTabId = await resolveTargetClaudeTabId();
+  if (claudeTabId !== null) {
+    try {
+      const info = await CTM.sendMessageToClaudeTab(claudeTabId, {
+        type: 'CLAUDE_GET_ACCOUNT_INFO',
+      });
+      if (info && info.ok) {
+        detectedName = typeof info.name === 'string' ? info.name.trim() : '';
+        detectedPlan = typeof info.plan === 'string' ? info.plan.trim() : '';
+      }
+    } catch {
+      // Continuar con nombre por defecto
+    }
+  }
+
+  const accounts = await loadSavedAccountsRaw();
+  const existingIdx = accounts.findIndex((a) => a.fingerprint === fingerprint);
+  const label =
+    customLabel.trim() ||
+    detectedName ||
+    (existingIdx >= 0 ? accounts[existingIdx].label : '') ||
+    `Cuenta #${accounts.length + 1}`;
+  const plan = detectedPlan || (existingIdx >= 0 ? accounts[existingIdx].plan : '') || '';
+  const nowIso = new Date().toISOString();
+
+  let savedEntry;
+  if (existingIdx >= 0) {
+    savedEntry = {
+      ...accounts[existingIdx],
+      label,
+      plan,
+      cookies,
+      savedAt: nowIso,
+    };
+    accounts[existingIdx] = savedEntry;
+  } else {
+    savedEntry = {
+      id: `acc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      label,
+      plan,
+      fingerprint,
+      cookies,
+      savedAt: nowIso,
+    };
+    accounts.push(savedEntry);
+  }
+
+  await saveSavedAccountsRaw(accounts);
+  const publicList = await refreshPublicSavedAccounts();
+  pushRemoteClaudeStateToCli(true);
+
+  return {
+    ok: true,
+    updated: existingIdx >= 0,
+    account: publicList.find((a) => a.id === savedEntry.id) || null,
+    accounts: publicList,
+  };
+}
+
+async function deleteSavedClaudeAccount(accountId) {
+  const accounts = await loadSavedAccountsRaw();
+  const idx = accounts.findIndex((a) => a.id === accountId);
+  if (idx < 0) {
+    return { ok: false, error: 'Sesión guardada no encontrada.' };
+  }
+  const [removed] = accounts.splice(idx, 1);
+  await saveSavedAccountsRaw(accounts);
+  const publicList = await refreshPublicSavedAccounts();
+  pushRemoteClaudeStateToCli(true);
+  return {
+    ok: true,
+    removedLabel: removed?.label || '',
+    accounts: publicList,
+  };
+}
+
+async function waitForClaudeTabReadyOrLimited(tabId, timeoutMs = 16_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const ping = await CTM.sendMessageToClaudeTab(tabId, { type: 'CLAUDE_PING' });
+      if (ping && ping.ok) {
+        if (ping.rateLimit && ping.rateLimit.reached) {
+          return { ready: false, rateLimit: ping.rateLimit };
+        }
+        if (ping.found) {
+          // Espera corta para confirmar que no apareció banner tardío de cuota
+          await new Promise((r) => setTimeout(r, 350));
+          const confirmPing = await CTM.sendMessageToClaudeTab(tabId, { type: 'CLAUDE_PING' }).catch(
+            () => null,
+          );
+          if (confirmPing && confirmPing.ok && confirmPing.rateLimit && confirmPing.rateLimit.reached) {
+            return { ready: false, rateLimit: confirmPing.rateLimit };
+          }
+          return { ready: true, rateLimit: null };
+        }
+      }
+    } catch {
+      // La pestaña todavía está recargando
+    }
+    await new Promise((r) => setTimeout(r, 450));
+  }
+  return { ready: false, rateLimit: null };
+}
+
+async function switchSavedClaudeAccount(
+  accountId,
+  {
+    targetTabId = null,
+    transferMarkdown = '',
+    autoSend = true,
+    prependProtocol = true,
+    checkLimitAfterReload = false,
+  } = {},
+) {
+  const accounts = await loadSavedAccountsRaw();
+  const targetAcc = accounts.find((a) => a.id === accountId);
+  if (!targetAcc || !Array.isArray(targetAcc.cookies) || targetAcc.cookies.length === 0) {
+    return { ok: false, error: 'La sesión guardada no existe o no tiene cookies válidas.' };
+  }
+
+  // 1) Eliminar cookies actuales de sesión en claude.ai (preservando cookies de Cloudflare)
+  const currentCookies = await getClaudeAuthCookies();
+  for (const c of currentCookies) {
+    const cleanHost = String(c.domain || 'claude.ai').replace(/^\./, '');
+    const proto = c.secure ? 'https' : 'http';
+    const removeUrl = `${proto}://${cleanHost}${c.path || '/'}`;
+    try {
+      await chrome.cookies.remove({
+        url: removeUrl,
+        name: c.name,
+        ...(c.storeId ? { storeId: c.storeId } : {}),
+      });
+    } catch {
+      // Continuar
+    }
+  }
+
+  // 2) Restaurar todas las cookies guardadas de la cuenta elegida
+  let restoredCount = 0;
+  for (const c of targetAcc.cookies) {
+    const cleanHost = String(c.domain || 'claude.ai').replace(/^\./, '');
+    const proto = c.secure || c.name.startsWith('__Secure-') || c.name.startsWith('__Host-') ? 'https' : 'http';
+    const cookieUrl = `${proto}://${cleanHost}${c.path || '/'}`;
+    const details = {
+      url: cookieUrl,
+      name: c.name,
+      value: c.value,
+      path: c.path || '/',
+      secure: Boolean(c.secure || proto === 'https'),
+      httpOnly: Boolean(c.httpOnly),
+    };
+    if (!c.hostOnly && !c.name.startsWith('__Host-') && c.domain) {
+      details.domain = c.domain;
+    }
+    if (
+      c.sameSite === 'no_restriction' ||
+      c.sameSite === 'lax' ||
+      c.sameSite === 'strict' ||
+      c.sameSite === 'unspecified'
+    ) {
+      details.sameSite = c.sameSite;
+    }
+    if (!c.session && typeof c.expirationDate === 'number' && c.expirationDate > Date.now() / 1000) {
+      details.expirationDate = c.expirationDate;
+    }
+    if (c.storeId) {
+      details.storeId = c.storeId;
+    }
+    try {
+      const setRes = await chrome.cookies.set(details);
+      if (setRes) restoredCount += 1;
+    } catch {
+      // Algunas cookies opcionales pueden ser rechazadas; continuamos con sessionKey y el resto
+    }
+  }
+
+  if (restoredCount === 0) {
+    return { ok: false, error: 'Chrome no permitió restaurar las cookies de la sesión.' };
+  }
+
+  const publicList = await refreshPublicSavedAccounts();
+
+  // 3) Recargar/abrir https://claude.ai/new en la pestaña de Claude para evitar 404 del chat de la cuenta anterior
+  const resolvedTabId = await resolveTargetClaudeTabId(targetTabId);
+  let activeTab = resolvedTabId;
+  if (activeTab !== null) {
+    const oldSt = tabStates[String(activeTab)];
+    if (oldSt) {
+      abortBatchesForTab(activeTab, oldSt.currentConvKey, 'Cambiaste de cuenta de Claude.');
+      oldSt.currentConvKey = null;
+      oldSt.convSwitchedAt = Date.now();
+    }
+    tabConversations.delete(activeTab);
+    try {
+      await chrome.tabs.update(activeTab, { url: 'https://claude.ai/new' });
+    } catch {
+      // Fallback recarga
+      try {
+        await chrome.tabs.reload(activeTab);
+      } catch {
+        // Ignorar
+      }
+    }
+  } else if (chrome?.tabs?.create) {
+    const created = await chrome.tabs.create({ url: 'https://claude.ai/new', active: true });
+    activeTab = typeof created?.id === 'number' ? created.id : null;
+  }
+
+  // 4) Si se solicitó traslado automático (.md) o verificación post-recarga, esperar a que cargue claude.ai/new
+  let transferred = false;
+  let transferError = '';
+  let targetRateLimited = false;
+  let targetRateLimit = null;
+
+  if ((transferMarkdown || checkLimitAfterReload) && activeTab !== null) {
+    await new Promise((r) => setTimeout(r, 900));
+    const check = await waitForClaudeTabReadyOrLimited(activeTab, 16_000);
+    if (check.rateLimit && check.rateLimit.reached) {
+      targetRateLimited = true;
+      targetRateLimit = check.rateLimit;
+      await markAccountRateLimited(targetAcc.id, check.rateLimit);
+      transferError = `La cuenta "${targetAcc.label}" también está en límite de cuota${check.rateLimit.resetTime ? ` (vuelve ${check.rateLimit.resetTime})` : ''}.`;
+    } else if (check.ready) {
+      await clearAccountRateLimit(targetAcc.id);
+      if (transferMarkdown) {
+        let finalText = transferMarkdown;
+        if (prependProtocol) {
+          await detectCli({ silent: true });
+          finalText = CTM.buildCtmProtocolPrompt(lastHealth, transferMarkdown);
+        }
+        const writeRes = await writeTextToClaude(finalText, {
+          tabId: activeTab,
+          mode: 'replace',
+          autoSend,
+        });
+        if (writeRes && writeRes.ok) {
+          transferred = Boolean(autoSend ? writeRes.sent : true);
+          if (autoSend && !writeRes.sent) {
+            transferError = writeRes.sendError || 'Se pegó pero no se pudo pulsar Enviar.';
+          } else {
+            resetChainStateForNewHumanTurn();
+          }
+        } else {
+          transferError = writeRes?.error || 'No se pudo inyectar el Markdown tras cambiar de cuenta.';
+        }
+      }
+    } else {
+      transferError =
+        'La cuenta cambió, pero claude.ai tardó demasiado en cargar el editor (verifica si la cookie expiró).';
+    }
+  }
+
+  const finalPublicList = await refreshPublicSavedAccounts();
+  pushRemoteClaudeStateToCli(true);
+
+  return {
+    ok: !targetRateLimited,
+    account: finalPublicList.find((a) => a.id === targetAcc.id) || null,
+    accounts: finalPublicList,
+    restoredCount,
+    tabId: activeTab,
+    transferred,
+    transferError,
+    targetRateLimited,
+    targetRateLimit,
+    error: targetRateLimited ? transferError : '',
+  };
+}
+
+async function handleAutoRotateOnRateLimit(tabId, data) {
+  if (autoRotateInFlight) return;
+  if (Date.now() - lastAutoRotateAt < 12_000) return;
+
+  const activeFp = await getCurrentSessionKeyFingerprint();
+  const accounts = await loadSavedAccountsRaw();
+  if (accounts.length === 0) return;
+
+  const currentAcc = accounts.find((a) => activeFp && a.fingerprint === activeFp) || null;
+  if (currentAcc) {
+    await markAccountRateLimited(currentAcc.id, data?.rateLimit);
+  }
+
+  if (config?.autoRotateAccount === false) {
+    return;
+  }
+
+  const now = Date.now();
+  const updatedAccounts = await loadSavedAccountsRaw();
+  const candidates = updatedAccounts.filter((acc) => {
+    if (currentAcc && acc.id === currentAcc.id) return false;
+    if (activeFp && acc.fingerprint === activeFp) return false;
+    if (typeof acc.rateLimitedUntilMs === 'number' && acc.rateLimitedUntilMs > now) return false;
+    return Array.isArray(acc.cookies) && acc.cookies.length > 0;
+  });
+
+  const fromLabel = currentAcc?.label || 'Cuenta actual';
+  const resetTime = data?.rateLimit?.resetTime || null;
+
+  if (candidates.length === 0) {
+    if (updatedAccounts.length > 1) {
+      emitStatus('Todas las cuentas guardadas están en límite de cuota', 'err');
+      notifyCliAutoRotateEvent({
+        status: 'all_exhausted',
+        fromLabel,
+        resetTime,
+        accounts: cachedPublicSavedAccounts,
+      });
+    }
+    return;
+  }
+
+  autoRotateInFlight = true;
+  try {
+    const conv = tabConversations.get(tabId);
+    const messages =
+      Array.isArray(data?.messages) && data.messages.length > 0
+        ? data.messages
+        : Array.isArray(conv?.messages)
+          ? conv.messages
+          : [];
+    const compiled = buildExtensionHandoffMarkdown({
+      convTitle: data?.convTitle || conv?.convTitle || 'Chat de Claude',
+      fromLabel,
+      currentModel: data?.currentModel || conv?.currentModel || null,
+      messages,
+    });
+
+    for (const candidate of candidates) {
+      emitStatus(`Cuota agotada → cambiando automáticamente a "${candidate.label}"...`, 'warn');
+      notifyCliAutoRotateEvent({
+        status: 'starting',
+        fromLabel,
+        toLabel: candidate.label,
+        resetTime,
+        messageCount: compiled.includedTurns,
+      });
+
+      const res = await switchSavedClaudeAccount(candidate.id, {
+        targetTabId: tabId,
+        transferMarkdown: compiled.markdown,
+        autoSend: true,
+        prependProtocol: true,
+        checkLimitAfterReload: true,
+      });
+
+      if (res.targetRateLimited) {
+        // Esta cuenta también estaba agotada; intentar con la siguiente
+        continue;
+      }
+
+      if (res.ok) {
+        lastAutoRotateAt = Date.now();
+        emitStatus(
+          res.transferred
+            ? `Cambio automático → "${candidate.label}" (chat trasladado ✓)`
+            : `Cambio automático → "${candidate.label}" ✓`,
+          'ok',
+        );
+        notifyCliAutoRotateEvent({
+          status: 'completed',
+          fromLabel,
+          toLabel: candidate.label,
+          transferred: Boolean(res.transferred),
+          messageCount: compiled.includedTurns,
+          transferError: res.transferError || '',
+          accounts: res.accounts || cachedPublicSavedAccounts,
+        });
+        return;
+      }
+    }
+
+    lastAutoRotateAt = Date.now();
+    emitStatus('Todas las cuentas guardadas están en límite de cuota', 'err');
+    notifyCliAutoRotateEvent({
+      status: 'all_exhausted',
+      fromLabel,
+      resetTime,
+      accounts: cachedPublicSavedAccounts,
+    });
+  } finally {
+    autoRotateInFlight = false;
   }
 }
 
@@ -849,6 +1555,8 @@ function buildRemoteClaudePayload() {
     browserLabel: detectBrowserLabel(),
     activeTabId: st?.tabId ?? tabs[0]?.tabId ?? null,
     tabs,
+    savedAccounts: cachedPublicSavedAccounts,
+    autoRotateAccount: config?.autoRotateAccount !== false,
     connected: Boolean(st || tabs.length > 0),
     claudeReady: Boolean(st && st.editorReady),
     convId: st && st.currentConvKey && !String(st.currentConvKey).startsWith('tab:') ? st.currentConvKey : null,
@@ -1001,6 +1709,7 @@ async function handleCliWsMessage(rawText) {
   if (msg.type === 'remote_request_sync') {
     await ensureExtensionClientId();
     await refreshKnownClaudeTabs();
+    await refreshPublicSavedAccounts();
     const targetId = await resolveTargetClaudeTabId();
     if (targetId !== null) {
       await scanClaudeTab(targetId);
@@ -1008,6 +1717,53 @@ async function handleCliWsMessage(rawText) {
       await bootstrapOpenClaudeTabs();
     }
     pushRemoteClaudeStateToCli(true);
+    return;
+  }
+
+  if (msg.type === 'remote_set_auto_rotate') {
+    const nextVal = Boolean(msg.enabled);
+    config = await CTM.saveConfig({ autoRotateAccount: nextVal });
+    pushRemoteClaudeStateToCli(true);
+    return;
+  }
+
+  if (msg.type === 'remote_switch_account') {
+    const id = typeof msg.id === 'string' ? msg.id : '';
+    const accountId = typeof msg.accountId === 'string' ? msg.accountId : '';
+    const requestedTabId = typeof msg.targetTabId === 'number' ? msg.targetTabId : null;
+    const transferMarkdown = typeof msg.transferMarkdown === 'string' ? msg.transferMarkdown : '';
+    const autoSend = msg.autoSend !== false;
+    const prependProtocol = msg.prependProtocol !== false;
+
+    let res;
+    try {
+      res = await switchSavedClaudeAccount(accountId, {
+        targetTabId: requestedTabId,
+        transferMarkdown,
+        autoSend,
+        prependProtocol,
+      });
+    } catch (err) {
+      res = {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Error cambiando de cuenta en Chrome.',
+      };
+    }
+
+    if (cliWs && cliWs.readyState === WebSocket.OPEN) {
+      cliWs.send(
+        JSON.stringify({
+          type: 'remote_account_switch_ack',
+          id,
+          ok: Boolean(res?.ok),
+          account: res?.account || null,
+          accounts: Array.isArray(res?.accounts) ? res.accounts : cachedPublicSavedAccounts,
+          transferred: Boolean(res?.transferred),
+          transferError: res?.transferError || '',
+          error: res?.error || '',
+        }),
+      );
+    }
     return;
   }
 
@@ -1276,6 +2032,7 @@ async function ensureCliWebSocket() {
   await ensureInitialized();
   await ensureExtensionClientId();
   await refreshKnownClaudeTabs();
+  await refreshPublicSavedAccounts();
   if (typeof WebSocket === 'undefined') return;
   const targetTabId = await resolveTargetClaudeTabId();
   if (targetTabId === null) {
@@ -2990,6 +3747,7 @@ function syncProtocolBlocks(tabId, data, { editorReady = null, url = '' } = {}) 
   void ensureCliWebSocket();
 
   // Si Claude alcanzó el límite de cuota en esta pestaña, no seguir enviando respuestas al input bloqueado
+  // y disparar cambio automático de cuenta + traslado .md si hay otra cuenta registrada disponible
   if (data.rateLimit && data.rateLimit.reached) {
     abortBatchesForTab(
       tabId,
@@ -3001,6 +3759,7 @@ function syncProtocolBlocks(tabId, data, { editorReady = null, url = '' } = {}) 
       'err',
     );
     broadcastState();
+    void handleAutoRotateOnRateLimit(tabId, data);
     return;
   }
 
@@ -3481,6 +4240,71 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       else if (message.action === 'pause') handleStopChain();
       else if (message.action === 'resume') handleResumeChain();
       sendResponse({ ok: true });
+    });
+    return true;
+  }
+
+  if (message.type === 'CTM_BG_ACCOUNTS_LIST') {
+    void ensureInitialized().then(async () => {
+      try {
+        const accounts = await refreshPublicSavedAccounts();
+        sendResponse({ ok: true, accounts });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          accounts: [],
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+    return true;
+  }
+
+  if (message.type === 'CTM_BG_ACCOUNTS_REGISTER') {
+    void ensureInitialized().then(async () => {
+      try {
+        const res = await registerCurrentClaudeAccount({
+          customLabel: typeof message.label === 'string' ? message.label : '',
+        });
+        sendResponse(res);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+    return true;
+  }
+
+  if (message.type === 'CTM_BG_ACCOUNTS_SWITCH') {
+    void ensureInitialized().then(async () => {
+      try {
+        const res = await switchSavedClaudeAccount(String(message.accountId || ''), {
+          targetTabId: typeof message.tabId === 'number' ? message.tabId : null,
+        });
+        sendResponse(res);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+    return true;
+  }
+
+  if (message.type === 'CTM_BG_ACCOUNTS_DELETE') {
+    void ensureInitialized().then(async () => {
+      try {
+        const res = await deleteSavedClaudeAccount(String(message.accountId || ''));
+        sendResponse(res);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     });
     return true;
   }

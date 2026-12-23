@@ -144,6 +144,7 @@ const SLASH_COMMANDS: Array<{
 }> = [
   { command: '/config', aliases: ['/menu'], description: 'Abrir menú de configuración (MCP, ACP, Skills, LOG)' },
   { command: '/sessions', aliases: ['/sesiones', '/tabs', '/ventanas', '/switch'], description: 'Elegir ventana/navegador/pestaña de Claude y trasladar chat (.md)' },
+  { command: '/accounts', aliases: ['/cuentas', '/cuenta', '/account'], description: 'Cambiar de cuenta guardada en la misma pestaña (por cookies)' },
   { command: '/transfer', aliases: ['/trasladar', '/migrar', '/handoff'], description: 'Recopilar chat actual en .md e inyectarlo en otra sesión de Claude' },
   { command: '/model', aliases: ['/modelo', '/models'], description: 'Consultar o cambiar el modelo de Claude Web' },
   { command: '/esfuerzo', aliases: ['/effort'], description: 'Consultar o cambiar el esfuerzo (Bajo, Medio, Alto, Extra, Máx)' },
@@ -613,6 +614,9 @@ export function ClaudToMachineApp({
   const [sessionPickerMode, setSessionPickerMode] = useState<null | 'select' | 'transfer'>(null);
   const [sessionPickerIndex, setSessionPickerIndex] = useState<number>(0);
   const [sessionTransferring, setSessionTransferring] = useState<boolean>(false);
+  const [accountPickerOpen, setAccountPickerOpen] = useState<boolean>(false);
+  const [accountPickerIndex, setAccountPickerIndex] = useState<number>(0);
+  const [accountSwitching, setAccountSwitching] = useState<boolean>(false);
   const [modelPickerIndex, setModelPickerIndex] = useState<number>(0);
   const [effortPickerIndex, setEffortPickerIndex] = useState<number>(0);
   const [cliAutoIndex, setCliAutoIndex] = useState<number>(0);
@@ -692,6 +696,7 @@ export function ClaudToMachineApp({
     setEffortPickerOpen(false);
     setUsagePanelOpen(false);
     setSessionPickerMode(null);
+    setAccountPickerOpen(false);
     if (next === 'install') {
       if (!extensionGuide) {
         triggerInstallExtension();
@@ -750,6 +755,16 @@ export function ClaudToMachineApp({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (snapshot.autoRotateEvent?.message) {
+      setNotice(snapshot.autoRotateEvent.message);
+      if (snapshot.autoRotateEvent.status === 'completed') {
+        setHiddenMessageCount(0);
+        setScrollOffset(0);
+      }
+    }
+  }, [snapshot.autoRotateEvent?.updatedAt]);
 
   const activeCliPending = snapshot.pendingJobs[0] ?? null;
   const activeExtConfirm = snapshot.remoteState?.pendingConfirm ?? null;
@@ -829,6 +844,29 @@ export function ClaudToMachineApp({
       }
       if (cmd === '/extencion' || cmd === '/extension' || cmd === '/install' || cmd === '/ext') {
         openMode('install');
+        return;
+      }
+      if (
+        cmd === '/accounts' ||
+        cmd === '/cuentas' ||
+        cmd === '/cuenta' ||
+        cmd === '/account'
+      ) {
+        setHelpOpen(false);
+        setModelPickerOpen(false);
+        setEffortPickerOpen(false);
+        setUsagePanelOpen(false);
+        setSessionPickerMode(null);
+        controller.requestRemoteSync();
+        const accounts = snapshot.savedAccounts;
+        const otherIdx = accounts.findIndex((a) => !a.isActive);
+        setAccountPickerIndex(otherIdx >= 0 ? otherIdx : 0);
+        setAccountPickerOpen(true);
+        setNotice(
+          accounts.length > 0
+            ? `${accounts.length} cuenta(s) registrada(s) · Enter cambiar · t cambiar + trasladar (.md)`
+            : 'Registra cuentas desde el popup de la extensión (+ Registrar sesión)',
+        );
         return;
       }
       if (
@@ -1257,7 +1295,11 @@ export function ClaudToMachineApp({
   useEffect(() => {
     const animateNow =
       (mode === 'remote' &&
-        (Boolean(remoteLoadingState) || snapshot.claudeModels.loading || sessionTransferring)) ||
+        (Boolean(remoteLoadingState) ||
+          snapshot.claudeModels.loading ||
+          sessionTransferring ||
+          accountSwitching ||
+          snapshot.autoRotateEvent?.status === 'starting')) ||
       (mode === 'agent' && acpIsBusy) ||
       skillInstalling;
     if (!animateNow) {
@@ -1274,6 +1316,8 @@ export function ClaudToMachineApp({
     remoteLoadingState,
     snapshot.claudeModels.loading,
     sessionTransferring,
+    accountSwitching,
+    snapshot.autoRotateEvent?.status,
     acpIsBusy,
     skillInstalling,
   ]);
@@ -1333,6 +1377,7 @@ export function ClaudToMachineApp({
   const visibleModelCount = Math.min(6, Math.max(1, snapshot.claudeModels.models.length));
   const visibleEffortCount = Math.min(6, Math.max(1, snapshot.claudeModels.efforts.length));
   const visibleSessionCount = Math.min(6, Math.max(1, snapshot.claudeSessions.length));
+  const visibleAccountCount = Math.min(6, Math.max(1, snapshot.savedAccounts.length));
   const modelPickerRows =
     modelPickerOpen && !isSlashMenuOpen
       ? snapshot.claudeModels.loading
@@ -1351,8 +1396,19 @@ export function ClaudToMachineApp({
         ? 4
         : visibleSessionCount + 4
       : 0;
+  const accountPickerRows =
+    accountPickerOpen && !isSlashMenuOpen && !modelPickerOpen && !effortPickerOpen && !sessionPickerMode
+      ? accountSwitching
+        ? 4
+        : visibleAccountCount + 4
+      : 0;
   const usagePanelRows =
-    usagePanelOpen && !isSlashMenuOpen && !modelPickerOpen && !effortPickerOpen && !sessionPickerMode
+    usagePanelOpen &&
+    !isSlashMenuOpen &&
+    !modelPickerOpen &&
+    !effortPickerOpen &&
+    !sessionPickerMode &&
+    !accountPickerOpen
       ? 9
       : 0;
   const helpCardRows =
@@ -1361,6 +1417,7 @@ export function ClaudToMachineApp({
     !modelPickerOpen &&
     !effortPickerOpen &&
     !sessionPickerMode &&
+    !accountPickerOpen &&
     !usagePanelOpen
       ? 12
       : 0;
@@ -1374,6 +1431,10 @@ export function ClaudToMachineApp({
         (s) => s.sessionKey !== snapshot.activeSessionKey && !s.rateLimit?.reached,
       ) ?? null,
     [snapshot.claudeSessions, snapshot.activeSessionKey],
+  );
+  const fallbackSavedAccount = useMemo(
+    () => snapshot.savedAccounts.find((a) => !a.isActive && !a.rateLimited) ?? null,
+    [snapshot.savedAccounts],
   );
   const rateLimitBannerRows =
     activeRateLimit && !activeAcpPerm && !hasAnyPendingApproval ? 3 : 0;
@@ -1391,6 +1452,7 @@ export function ClaudToMachineApp({
     modelPickerRows +
     effortPickerRows +
     sessionPickerRows +
+    accountPickerRows +
     usagePanelRows +
     helpCardRows +
     (1 + composerInputRows + 1) + // marginTop + líneas de input + fila de metadata del composer
@@ -2388,6 +2450,95 @@ export function ClaudToMachineApp({
       if (key.pageDown || (key.ctrl && key.downArrow) || (key.shift && key.downArrow)) {
         const step = key.pageDown ? Math.max(4, Math.floor(remoteViewportRows / 2)) : 3;
         setScrollOffset((prev) => Math.max(0, prev - step));
+        return;
+      }
+
+      // Selector interactivo de CUENTAS guardadas por cookies (/accounts)
+      if (accountPickerOpen) {
+        const accounts = snapshot.savedAccounts;
+        const safeIdx = accounts.length > 0 ? Math.min(accountPickerIndex, accounts.length - 1) : 0;
+        const picked = accounts[safeIdx] ?? null;
+
+        const runAccountSwitch = (transferCurrentChat: boolean, autoSend: boolean) => {
+          if (!picked || accountSwitching) return;
+          setAccountSwitching(true);
+          setNotice(
+            transferCurrentChat
+              ? `Cambiando a "${picked.label}" y trasladando chat (.md)...`
+              : `Cambiando sesión de Claude a "${picked.label}"...`,
+          );
+          void controller
+            .switchClaudeAccount(picked.id, { transferCurrentChat, autoSend })
+            .then((res) => {
+              if (res.ok) {
+                setAccountPickerOpen(false);
+                setHiddenMessageCount(0);
+                setScrollOffset(0);
+                if (transferCurrentChat && res.transferred) {
+                  setAwaitingReplyBaseCount(0);
+                  setNotice(
+                    `✓ Cuenta cambiada a "${picked.label}" y chat trasladado (${res.messageCount || 0} turnos)${autoSend ? ' ✓' : ' (pegado)'}`,
+                  );
+                } else if (transferCurrentChat && res.transferError) {
+                  setNotice(`Cuenta cambiada a "${picked.label}", pero: ${res.transferError}`);
+                } else {
+                  setNotice(`✓ Sesión cambiada a "${picked.label}" en la misma pestaña`);
+                }
+              } else {
+                setNotice(`Error: ${res.error || 'No se pudo cambiar la cuenta'}`);
+              }
+            })
+            .finally(() => {
+              setAccountSwitching(false);
+            });
+        };
+
+        if (key.escape) {
+          if (!accountSwitching) {
+            setAccountPickerOpen(false);
+            setNotice('Selector de cuentas cerrado');
+          }
+          return;
+        }
+        if (input.toLowerCase() === 'r') {
+          controller.requestRemoteSync();
+          setNotice('Recargando cuentas guardadas desde la extensión...');
+          return;
+        }
+        if (input.toLowerCase() === 'a') {
+          const nextAuto = !snapshot.autoRotateAccount;
+          controller.setAutoRotateAccount(nextAuto);
+          setNotice(
+            nextAuto
+              ? 'Auto-cambio de cuenta al agotar cuota ACTIVADO ✓'
+              : 'Auto-cambio de cuenta al agotar cuota DESACTIVADO',
+          );
+          return;
+        }
+        if (key.upArrow || input === 'k') {
+          if (accounts.length > 0) {
+            setAccountPickerIndex((prev) => (prev + accounts.length - 1) % accounts.length);
+          }
+          return;
+        }
+        if (key.downArrow || input === 'j') {
+          if (accounts.length > 0) {
+            setAccountPickerIndex((prev) => (prev + 1) % accounts.length);
+          }
+          return;
+        }
+        if (input.toLowerCase() === 't') {
+          runAccountSwitch(true, true);
+          return;
+        }
+        if (input.toLowerCase() === 'p') {
+          runAccountSwitch(true, false);
+          return;
+        }
+        if (key.return && picked && !accountSwitching) {
+          runAccountSwitch(false, true);
+          return;
+        }
         return;
       }
 
@@ -4518,15 +4669,25 @@ export function ClaudToMachineApp({
             </Text>
           </Text>
           <Text color={THEME.muted} wrap="truncate-end">
-            {fallbackAvailableSession ? (
+            {snapshot.autoRotateEvent?.status === 'starting' ? (
+              <Text color={THEME.warn} bold>
+                {SPINNER_FRAMES[animTick % SPINNER_FRAMES.length]} {snapshot.autoRotateEvent.message}
+              </Text>
+            ) : fallbackSavedAccount ? (
+              <>
+                Otra cuenta lista: <Text color={THEME.ok} bold>{fallbackSavedAccount.label}</Text>{' '}
+                {snapshot.autoRotateAccount ? '(auto-cambio activo) · ' : '· '}
+                <Text color={THEME.accent} bold>/accounts</Text> + <Text color={THEME.text} bold>t</Text> para cambiar y trasladar (.md)
+              </>
+            ) : fallbackAvailableSession ? (
               <>
                 Otra cuenta lista: <Text color={THEME.ok} bold>[{fallbackAvailableSession.browserLabel}]</Text>{' '}
                 — escribe <Text color={THEME.accent} bold>/transfer</Text> para trasladar este chat (.md) ahora
               </>
             ) : (
               <>
-                Abre otra cuenta en otro navegador/perfil con claude.ai y usa{' '}
-                <Text color={THEME.accent} bold>/transfer</Text> para migrar el chat (.md)
+                Registra otra cuenta en el popup de la extensión (<Text color={THEME.text}>+ Registrar sesión</Text>) o usa{' '}
+                <Text color={THEME.accent} bold>/transfer</Text>
               </>
             )}
           </Text>
@@ -4893,6 +5054,81 @@ export function ClaudToMachineApp({
                     <Text color={THEME.text}>↑/↓</Text> elegir  ·  <Text color={THEME.text}>enter</Text> cambiar sesión  ·  <Text color={THEME.text}>t</Text> trasladar chat (.md)  ·  <Text color={THEME.text}>p</Text> pegar .md  ·  <Text color={THEME.text}>esc</Text> cerrar
                   </>
                 )}
+              </Text>
+            </Box>
+          )}
+        </Box>
+      ) : accountPickerOpen ? (
+        <Box
+          marginTop={1}
+          borderStyle="bold"
+          borderLeft
+          borderTop={false}
+          borderRight={false}
+          borderBottom={false}
+          borderColor={THEME.ok}
+          paddingLeft={2}
+          flexDirection="column"
+        >
+          <Box justifyContent="space-between">
+            <Text color={THEME.ok} bold wrap="truncate-end">
+              ◆ Cuentas guardadas de Claude · {snapshot.savedAccounts.length} registrada(s){' '}
+              <Text color={snapshot.autoRotateAccount ? THEME.ok : THEME.warn}>
+                · Auto-cambio: {snapshot.autoRotateAccount ? 'ON' : 'OFF'}
+              </Text>
+            </Text>
+            <Text color={THEME.muted}>a auto-cambio · r recargar · esc cerrar</Text>
+          </Box>
+
+          {accountSwitching ? (
+            <Box flexDirection="column">
+              <Text color={THEME.warn}>
+                {SPINNER_FRAMES[animTick % SPINNER_FRAMES.length]} Aplicando cookies de sesión y cargando claude.ai/new...
+              </Text>
+              <Text color={THEME.muted}>Espera unos segundos mientras se establece la sesión en la pestaña.</Text>
+            </Box>
+          ) : snapshot.savedAccounts.length === 0 ? (
+            <Box flexDirection="column">
+              <Text color={THEME.muted}>
+                Aún no hay cuentas registradas. Abre el popup de la extensión en Chrome y pulsa "+ Registrar sesión".
+              </Text>
+              <Text color={THEME.muted}>Pulsa r tras registrar una cuenta o Esc para cerrar.</Text>
+            </Box>
+          ) : (
+            <Box flexDirection="column">
+              {snapshot.savedAccounts.slice(0, visibleAccountCount).map((acc, idx) => {
+                const focused =
+                  idx === Math.min(accountPickerIndex, snapshot.savedAccounts.length - 1);
+                return (
+                  <Box key={acc.id} justifyContent="space-between">
+                    <Text wrap="truncate-end">
+                      <Text color={focused ? THEME.accent : THEME.muted} bold={focused}>
+                        {focused ? '❯ ' : '  '}
+                      </Text>
+                      <Text color={acc.isActive ? THEME.ok : THEME.muted}>
+                        {acc.isActive ? '● ' : '○ '}
+                      </Text>
+                      <Text color={focused || acc.isActive ? THEME.text : THEME.muted} bold={focused || acc.isActive}>
+                        {acc.label}
+                      </Text>
+                      {acc.plan ? <Text color={THEME.muted}>  · {acc.plan}</Text> : null}
+                      <Text color={THEME.muted}>  · {acc.cookieCount} cookies</Text>
+                    </Text>
+                    <Text
+                      color={acc.rateLimited ? THEME.err : acc.isActive ? THEME.ok : THEME.muted}
+                      bold={acc.isActive || Boolean(acc.rateLimited)}
+                    >
+                      {acc.rateLimited
+                        ? ` [LÍMITE${acc.rateLimitReset ? ` ${acc.rateLimitReset}` : ''}]`
+                        : acc.isActive
+                          ? ' [ACTIVA]'
+                          : ' [guardada]'}
+                    </Text>
+                  </Box>
+                );
+              })}
+              <Text color={THEME.muted} wrap="truncate-end">
+                <Text color={THEME.text}>↑/↓</Text> elegir  ·  <Text color={THEME.text}>enter</Text> cambiar cuenta  ·  <Text color={THEME.text}>t</Text> cambiar + trasladar .md  ·  <Text color={THEME.text}>p</Text> pegar .md  ·  <Text color={THEME.text}>esc</Text> cerrar
               </Text>
             </Box>
           )}

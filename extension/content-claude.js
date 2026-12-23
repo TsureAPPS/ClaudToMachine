@@ -2188,10 +2188,34 @@
       return;
     }
 
+    if (message.type === 'CLAUDE_GET_ACCOUNT_INFO') {
+      const btn =
+        document.querySelector('[data-testid="user-menu-button"]') ||
+        document.querySelector('button[aria-label*="menu" i][data-testid*="user" i]');
+      const rawText = (btn?.innerText || btn?.textContent || '')
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      // En Claude suele aparecer ["T", "Tsurematsu", "Plan Free"] o ["Tsurematsu", "Free"]
+      const filtered = rawText.filter((s) => s.length > 1);
+      const name = filtered[0] || rawText[0] || '';
+      const plan =
+        filtered.find((s, i) => i > 0 && /\b(free|pro|max|ultra|team|enterprise|gratuito|plan)\b/i.test(s)) ||
+        filtered[1] ||
+        '';
+      sendResponse({
+        ok: true,
+        name: name.slice(0, 60),
+        plan: plan.slice(0, 40),
+      });
+      return;
+    }
+
     if (message.type === 'CLAUDE_PING') {
       const editor = findClaudeEditor();
       const sendBtn = findSendButton();
       const text = editor ? getEditorText(editor) : '';
+      const rateLimit = detectClaudeRateLimitFromDom();
       sendResponse({
         ok: true,
         found: Boolean(editor),
@@ -2199,6 +2223,7 @@
         canSend: Boolean(sendBtn && !isButtonDisabled(sendBtn)),
         isEmpty: text.length === 0,
         editorTestId: editor?.getAttribute('data-testid') || null,
+        rateLimit,
         url: window.location.href,
       });
       return;

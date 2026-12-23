@@ -11,6 +11,7 @@ import { createSkillsManager, type SkillsController } from './skills.ts';
 import {
   APP_NAME,
   APP_VERSION,
+  type AutoRotateStatusInfo,
   type BridgeSnapshot,
   type ClaudeEffortOption,
   type ClaudeModelOption,
@@ -27,6 +28,7 @@ import {
   type RemoteClaudeMessage,
   type RemoteClaudeState,
   type RemoteOutboxMessage,
+  type SavedClaudeAccount,
   type ServerConfig,
   type TimedAutoApproveMode,
 } from './types.ts';
@@ -73,6 +75,8 @@ interface BrowserClientState {
   browserBaseLabel: string;
   activeTabId: number | null;
   tabs: RawBrowserTabSummary[];
+  savedAccounts: SavedClaudeAccount[];
+  autoRotateAccount: boolean;
   lastState: RemoteClaudeState | null;
   updatedAt: string;
 }
@@ -138,6 +142,21 @@ export interface BridgeController {
     autoSent?: boolean;
     error?: string;
   }>;
+  switchClaudeAccount(
+    accountId: string,
+    options?: {
+      transferCurrentChat?: boolean;
+      autoSend?: boolean;
+    },
+  ): Promise<{
+    ok: boolean;
+    account?: SavedClaudeAccount | null;
+    transferred?: boolean;
+    transferError?: string;
+    messageCount?: number;
+    error?: string;
+  }>;
+  setAutoRotateAccount(enabled: boolean): boolean;
   sendRemoteDockAction(
     action: 'approve' | 'reject' | 'pause' | 'reset' | 'resume',
     itemId?: string,
@@ -397,6 +416,7 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
   let nextBrowserIndex = 1;
   let activeSessionKey: string | null = null;
   let remoteState: RemoteClaudeState | null = null;
+  let autoRotateEvent: AutoRotateStatusInfo | null = null;
   const claudeModels: ClaudeModelsState = {
     loading: false,
     currentModel: null,
@@ -564,6 +584,53 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
     return broadcastWs(payload);
   }
 
+  function sanitizeSavedAccounts(raw: unknown): SavedClaudeAccount[] {
+    if (!Array.isArray(raw)) return [];
+    const out: SavedClaudeAccount[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+      if (!id) continue;
+      out.push({
+        id,
+        label:
+          typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim() : 'Cuenta Claude',
+        plan: typeof obj.plan === 'string' ? obj.plan.trim() : '',
+        cookieCount:
+          typeof obj.cookieCount === 'number' && Number.isFinite(obj.cookieCount)
+            ? obj.cookieCount
+            : 0,
+        isActive: Boolean(obj.isActive),
+        rateLimited: Boolean(obj.rateLimited),
+        rateLimitReset:
+          typeof obj.rateLimitReset === 'string' && obj.rateLimitReset.trim()
+            ? obj.rateLimitReset.trim()
+            : null,
+        rateLimitedUntil:
+          typeof obj.rateLimitedUntil === 'string' && obj.rateLimitedUntil.trim()
+            ? obj.rateLimitedUntil.trim()
+            : null,
+        savedAt: typeof obj.savedAt === 'string' ? obj.savedAt : '',
+      });
+    }
+    return out;
+  }
+
+  function getActiveSavedAccounts(): SavedClaudeAccount[] {
+    const resolved = findClientAndSession(activeSessionKey);
+    if (resolved) return resolved.client.savedAccounts.map((a) => ({ ...a }));
+    const firstClient = Array.from(browserClients.values())[0];
+    return firstClient ? firstClient.savedAccounts.map((a) => ({ ...a })) : [];
+  }
+
+  function getActiveAutoRotateEnabled(): boolean {
+    const resolved = findClientAndSession(activeSessionKey);
+    if (resolved) return resolved.client.autoRotateAccount;
+    const firstClient = Array.from(browserClients.values())[0];
+    return firstClient ? firstClient.autoRotateAccount : true;
+  }
+
   function getSnapshot(): BridgeSnapshot {
     const cliAutoActive = isCliAutoApproveActive();
     const sessions = buildClaudeSessions();
@@ -602,6 +669,9 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
         : null,
       claudeSessions: sessions,
       activeSessionKey,
+      savedAccounts: getActiveSavedAccounts(),
+      autoRotateAccount: getActiveAutoRotateEnabled(),
+      autoRotateEvent: autoRotateEvent ? { ...autoRotateEvent } : null,
       claudeModels: {
         ...claudeModels,
         models: claudeModels.models.map((m) => ({ ...m })),
@@ -1457,6 +1527,128 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
     };
   }
 
+  async function switchClaudeAccount(
+    accountId: string,
+    options?: {
+      transferCurrentChat?: boolean;
+      autoSend?: boolean;
+    },
+  ): Promise<{
+    ok: boolean;
+    account?: SavedClaudeAccount | null;
+    transferred?: boolean;
+    transferError?: string;
+    messageCount?: number;
+    error?: string;
+  }> {
+    const resolved = findClientAndSession(activeSessionKey);
+    const client = resolved?.client ?? Array.from(browserClients.values())[0];
+    if (!client) {
+      return {
+        ok: false,
+        error: 'Extensión de Chrome no conectada. Abre https://claude.ai primero.',
+      };
+    }
+
+    let transferMarkdown = '';
+    let includedTurns = 0;
+
+    if (options?.transferCurrentChat && resolved) {
+      let sourceMessages: RemoteClaudeMessage[] = [];
+      let convTitle = resolved.session.convTitle;
+      let currentModel = resolved.session.currentModel;
+
+      const fetched = await fetchTranscriptFromSession(client, resolved.session.tabId);
+      if (fetched.ok && fetched.messages.length > 0) {
+        sourceMessages = fetched.messages;
+        convTitle = fetched.convTitle || convTitle;
+        currentModel = fetched.currentModel || currentModel;
+      } else if (remoteState && remoteState.messages.length > 0) {
+        sourceMessages = remoteState.messages;
+        convTitle = remoteState.convTitle || convTitle;
+      }
+
+      if (sourceMessages.length > 0) {
+        const compiled = buildChatHandoffMarkdown({
+          sourceSession: resolved.session,
+          convTitle,
+          currentModel,
+          messages: sourceMessages,
+        });
+        transferMarkdown = compiled.markdown;
+        includedTurns = compiled.includedTurns;
+      }
+    }
+
+    const reqId = `accsw_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
+    const timeoutMs = transferMarkdown ? 26_000 : 12_000;
+
+    return new Promise((resolvePromise) => {
+      const timer = setTimeout(() => {
+        pendingModelRequests.delete(reqId);
+        resolvePromise({
+          ok: false,
+          error: 'Tiempo agotado cambiando la sesión de Claude en Chrome.',
+        });
+      }, timeoutMs);
+
+      pendingModelRequests.set(reqId, {
+        timer,
+        resolve: (msg) => {
+          if (Array.isArray(msg.accounts)) {
+            client.savedAccounts = sanitizeSavedAccounts(msg.accounts);
+          }
+          emit();
+          if (!msg.ok) {
+            resolvePromise({
+              ok: false,
+              error:
+                typeof msg.error === 'string' && msg.error
+                  ? msg.error
+                  : 'No se pudo cambiar la cuenta de Claude.',
+            });
+            return;
+          }
+          const acct =
+            msg.account && typeof msg.account === 'object'
+              ? sanitizeSavedAccounts([msg.account])[0] ?? null
+              : null;
+          resolvePromise({
+            ok: true,
+            account: acct,
+            transferred: Boolean(msg.transferred),
+            transferError:
+              typeof msg.transferError === 'string' && msg.transferError
+                ? msg.transferError
+                : undefined,
+            messageCount: includedTurns || undefined,
+          });
+        },
+      });
+
+      try {
+        client.ws.send(
+          JSON.stringify({
+            type: 'remote_switch_account',
+            id: reqId,
+            accountId,
+            targetTabId: resolved?.session.tabId ?? null,
+            transferMarkdown,
+            autoSend: options?.autoSend !== false,
+            prependProtocol: true,
+          }),
+        );
+      } catch {
+        clearTimeout(timer);
+        pendingModelRequests.delete(reqId);
+        resolvePromise({
+          ok: false,
+          error: 'No se pudo enviar la solicitud de cambio de cuenta a Chrome.',
+        });
+      }
+    });
+  }
+
   function sanitizeModelOptions(raw: unknown): ClaudeModelOption[] {
     if (!Array.isArray(raw)) return [];
     const out: ClaudeModelOption[] = [];
@@ -1702,6 +1894,16 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
     });
   }
 
+  function setAutoRotateAccount(enabled: boolean): boolean {
+    const next = Boolean(enabled);
+    for (const client of browserClients.values()) {
+      client.autoRotateAccount = next;
+    }
+    const sent = broadcastWs({ type: 'remote_set_auto_rotate', enabled: next });
+    emit();
+    return sent;
+  }
+
   function sendRemoteDockAction(
     action: 'approve' | 'reject' | 'pause' | 'reset' | 'resume',
     itemId?: string,
@@ -1897,6 +2099,8 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
           browserBaseLabel: 'Chrome',
           activeTabId: null,
           tabs: [],
+          savedAccounts: [],
+          autoRotateAccount: true,
           lastState: null,
           updatedAt: new Date().toISOString(),
         });
@@ -1973,6 +2177,12 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
                   : null;
               client.activeTabId = activeTabId;
               client.tabs = sanitizeBrowserTabs(rawState.tabs);
+              if (Array.isArray(rawState.savedAccounts)) {
+                client.savedAccounts = sanitizeSavedAccounts(rawState.savedAccounts);
+              }
+              if (typeof rawState.autoRotateAccount === 'boolean') {
+                client.autoRotateAccount = rawState.autoRotateAccount;
+              }
               client.lastState = parsed;
               client.updatedAt = new Date().toISOString();
 
@@ -2002,10 +2212,45 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
           return;
         }
 
+        if (msg.type === 'remote_auto_rotate_event') {
+          const client = browserClients.get(ws);
+          if (client && Array.isArray(msg.accounts)) {
+            client.savedAccounts = sanitizeSavedAccounts(msg.accounts);
+          }
+          const st =
+            msg.status === 'starting' || msg.status === 'completed' || msg.status === 'all_exhausted'
+              ? msg.status
+              : 'idle';
+          const fromLabel = typeof msg.fromLabel === 'string' ? msg.fromLabel : 'Cuenta anterior';
+          const toLabel = typeof msg.toLabel === 'string' ? msg.toLabel : '';
+          const turns = typeof msg.messageCount === 'number' ? msg.messageCount : 0;
+          const resetTime = typeof msg.resetTime === 'string' && msg.resetTime ? msg.resetTime : '';
+          let message = '';
+          if (st === 'starting') {
+            message = `Cuota agotada en "${fromLabel}" → cambiando automáticamente a "${toLabel}" y trasladando chat (${turns} turnos)...`;
+          } else if (st === 'completed') {
+            message = msg.transferred
+              ? `✓ Cambio automático completado: "${fromLabel}" → "${toLabel}" (chat trasladado en la misma pestaña)`
+              : `✓ Cuenta cambiada automáticamente a "${toLabel}"${typeof msg.transferError === 'string' && msg.transferError ? ` (${msg.transferError})` : ''}`;
+          } else if (st === 'all_exhausted') {
+            message = `Todas las cuentas guardadas están en límite de cuota${resetTime ? ` (próximo reinicio ~${resetTime})` : ''}.`;
+          }
+          autoRotateEvent = {
+            status: st,
+            message,
+            fromLabel,
+            toLabel: toLabel || undefined,
+            updatedAt: new Date().toISOString(),
+          };
+          emit();
+          return;
+        }
+
         if (
           msg.type === 'remote_models_result' ||
           msg.type === 'remote_model_select_ack' ||
-          msg.type === 'remote_transcript_result'
+          msg.type === 'remote_transcript_result' ||
+          msg.type === 'remote_account_switch_ack'
         ) {
           const id = typeof msg.id === 'string' ? msg.id : '';
           const pending = pendingModelRequests.get(id);
@@ -2396,6 +2641,32 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
         return jsonResponse(result, origin, result.ok ? 200 : 200);
       }
 
+      if (req.method === 'GET' && url.pathname === '/api/accounts') {
+        return jsonResponse({ ok: true, accounts: getActiveSavedAccounts() }, origin, 200);
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/accounts/switch') {
+        let body: { accountId?: string; transferCurrentChat?: boolean; autoSend?: boolean };
+        try {
+          body = (await req.json()) as {
+            accountId?: string;
+            transferCurrentChat?: boolean;
+            autoSend?: boolean;
+          };
+        } catch {
+          return jsonResponse({ ok: false, error: 'Cuerpo JSON inválido.' }, origin, 400);
+        }
+        const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : '';
+        if (!accountId) {
+          return jsonResponse({ ok: false, error: 'El campo "accountId" es obligatorio.' }, origin, 400);
+        }
+        const res = await switchClaudeAccount(accountId, {
+          transferCurrentChat: Boolean(body.transferCurrentChat),
+          autoSend: typeof body.autoSend === 'boolean' ? body.autoSend : undefined,
+        });
+        return jsonResponse(res, origin, res.ok ? 200 : 400);
+      }
+
       if (req.method === 'GET' && url.pathname === '/api/sessions') {
         return jsonResponse(
           {
@@ -2606,6 +2877,8 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
     selectClaudeModel,
     selectClaudeSession,
     transferChatToSession,
+    switchClaudeAccount,
+    setAutoRotateAccount,
     sendRemoteDockAction,
     requestRemoteSync,
     clearRemoteOutgoing() {

@@ -24,6 +24,15 @@
   const maxChainInput = document.getElementById('max-chain-input');
   const statusLine = document.getElementById('status-line');
 
+  const registerSessionBtn = document.getElementById('register-session-btn');
+  const autoRotateToggle = document.getElementById('auto-rotate-toggle');
+  const autoRotateState = document.getElementById('auto-rotate-state');
+  const registerWarningBox = document.getElementById('register-warning-box');
+  const registerSessionLabel = document.getElementById('register-session-label');
+  const registerAcceptBtn = document.getElementById('register-accept-btn');
+  const registerRejectBtn = document.getElementById('register-reject-btn');
+  const savedSessionsList = document.getElementById('saved-sessions-list');
+
   let config = null;
   let lastHealth = null;
   let isConnected = false;
@@ -52,6 +61,9 @@
   function updateToggleLabels() {
     autoCommandState.textContent = autoCommandToggle.checked ? 'Activado' : 'Desactivado';
     autoSendState.textContent = autoSendToggle.checked ? 'Activado' : 'Desactivado';
+    if (autoRotateState && autoRotateToggle) {
+      autoRotateState.textContent = autoRotateToggle.checked ? 'Activado' : 'Desactivado';
+    }
   }
 
   function applyConfigToUi(cfg) {
@@ -62,6 +74,9 @@
     autoApproveToggle.checked = cfg.autoApprove;
     autoCommandToggle.checked = cfg.autoCommand;
     autoSendToggle.checked = cfg.autoSend;
+    if (autoRotateToggle) {
+      autoRotateToggle.checked = cfg.autoRotateAccount !== false;
+    }
     maxChainInput.value = String(cfg.maxChainSteps);
     updateToggleLabels();
   }
@@ -268,12 +283,176 @@
     setStatus(ok ? 'Prompt CTM copiado ✓' : 'No se pudo copiar.', ok ? 'ok' : 'warn');
   });
 
+  function sendBgMessage(payload) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(payload, (res) => {
+          if (chrome.runtime.lastError) {
+            resolve({ ok: false, error: chrome.runtime.lastError.message });
+            return;
+          }
+          resolve(res || { ok: false, error: 'Sin respuesta del servicio de extensión.' });
+        });
+      } catch (err) {
+        resolve({ ok: false, error: err?.message || 'Error de comunicación con background.' });
+      }
+    });
+  }
+
+  function renderSavedSessions(accounts) {
+    savedSessionsList.innerHTML = '';
+    if (!Array.isArray(accounts) || accounts.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'sessions-empty';
+      empty.textContent = 'No hay sesiones registradas todavía.';
+      savedSessionsList.appendChild(empty);
+      return;
+    }
+
+    for (const acc of accounts) {
+      const row = document.createElement('div');
+      row.className = acc.isActive ? 'session-row session-row--active' : 'session-row';
+
+      const info = document.createElement('div');
+      info.className = 'session-row__info';
+
+      const name = document.createElement('div');
+      name.className = 'session-row__name';
+      name.textContent = `${acc.isActive ? '● ' : ''}${acc.label}`;
+
+      const meta = document.createElement('div');
+      meta.className = 'session-row__meta';
+      const parts = [];
+      if (acc.plan) parts.push(acc.plan);
+      parts.push(`${acc.cookieCount || 0} cookies`);
+      if (acc.rateLimited) {
+        parts.push(`⚠ Límite${acc.rateLimitReset ? ` ${acc.rateLimitReset}` : ''}`);
+      } else if (acc.isActive) {
+        parts.push('Activa');
+      }
+      meta.textContent = parts.join(' · ');
+
+      info.appendChild(name);
+      info.appendChild(meta);
+
+      const actions = document.createElement('div');
+      actions.className = 'session-row__actions';
+
+      const useBtn = document.createElement('button');
+      useBtn.type = 'button';
+      useBtn.className = acc.isActive ? 'btn btn--ghost btn--xs' : 'btn btn--secondary btn--xs';
+      useBtn.textContent = acc.isActive ? 'Recargar' : 'Usar';
+      useBtn.title = 'Aplicar cookies de esta cuenta y abrir claude.ai/new';
+      useBtn.addEventListener('click', async () => {
+        useBtn.disabled = true;
+        setStatus(`Cambiando a "${acc.label}"...`, 'warn');
+        const res = await sendBgMessage({
+          type: 'CTM_BG_ACCOUNTS_SWITCH',
+          accountId: acc.id,
+          tabId: activeClaudeTabId,
+        });
+        if (res.ok) {
+          renderSavedSessions(res.accounts || []);
+          setStatus(`Sesión cambiada a "${acc.label}" ✓`, 'ok');
+        } else {
+          useBtn.disabled = false;
+          setStatus(res.error || 'No se pudo cambiar la sesión.', 'err');
+        }
+      });
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn--danger-ghost';
+      delBtn.textContent = '✕';
+      delBtn.title = `Eliminar sesión guardada "${acc.label}"`;
+      delBtn.addEventListener('click', async () => {
+        delBtn.disabled = true;
+        const res = await sendBgMessage({
+          type: 'CTM_BG_ACCOUNTS_DELETE',
+          accountId: acc.id,
+        });
+        if (res.ok) {
+          renderSavedSessions(res.accounts || []);
+          setStatus(`Sesión "${acc.label}" eliminada`, 'warn');
+        } else {
+          delBtn.disabled = false;
+          setStatus(res.error || 'No se pudo eliminar la sesión.', 'err');
+        }
+      });
+
+      actions.appendChild(useBtn);
+      actions.appendChild(delBtn);
+
+      row.appendChild(info);
+      row.appendChild(actions);
+      savedSessionsList.appendChild(row);
+    }
+  }
+
+  async function loadSavedSessions() {
+    const res = await sendBgMessage({ type: 'CTM_BG_ACCOUNTS_LIST' });
+    if (res.ok) {
+      renderSavedSessions(res.accounts || []);
+    }
+  }
+
+  if (autoRotateToggle) {
+    autoRotateToggle.addEventListener('change', async () => {
+      updateToggleLabels();
+      await CTM.saveConfig({ autoRotateAccount: autoRotateToggle.checked });
+      setStatus(
+        autoRotateToggle.checked
+          ? 'Auto-cambio de cuenta al agotar cuota activado ✓'
+          : 'Auto-cambio de cuenta desactivado',
+        autoRotateToggle.checked ? 'ok' : 'warn',
+      );
+    });
+  }
+
+  registerSessionBtn.addEventListener('click', () => {
+    registerSessionLabel.value = '';
+    registerWarningBox.hidden = false;
+    registerSessionLabel.focus();
+  });
+
+  registerRejectBtn.addEventListener('click', () => {
+    registerWarningBox.hidden = true;
+    registerSessionLabel.value = '';
+    setStatus('Registro de sesión cancelado.', '');
+  });
+
+  registerAcceptBtn.addEventListener('click', async () => {
+    registerAcceptBtn.disabled = true;
+    setStatus('Guardando sesión actual de claude.ai...', 'warn');
+    try {
+      const res = await sendBgMessage({
+        type: 'CTM_BG_ACCOUNTS_REGISTER',
+        label: registerSessionLabel.value.trim(),
+      });
+      if (res.ok) {
+        registerWarningBox.hidden = true;
+        registerSessionLabel.value = '';
+        renderSavedSessions(res.accounts || []);
+        setStatus(
+          res.updated
+            ? `Sesión "${res.account?.label || ''}" actualizada ✓`
+            : `Sesión "${res.account?.label || ''}" registrada ✓`,
+          'ok',
+        );
+      } else {
+        setStatus(res.error || 'No se pudo registrar la sesión.', 'err');
+      }
+    } finally {
+      registerAcceptBtn.disabled = false;
+    }
+  });
+
   CTM.onConfigChanged((next) => {
     applyConfigToUi(next);
   });
 
   void CTM.loadConfig().then(async (cfg) => {
     applyConfigToUi(cfg);
-    await Promise.all([detectCli(), checkClaudeTab()]);
+    await Promise.all([detectCli(), checkClaudeTab(), loadSavedSessions()]);
   });
 })();

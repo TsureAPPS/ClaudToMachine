@@ -121,6 +121,57 @@
 
       <div id="status-line" class="status-line" role="status" aria-live="polite"></div>
     </section>
+
+    <!-- Sección 3: Sesiones guardadas de Claude (cambio rápido por cookies) -->
+    <section class="card card--tight">
+      <div class="card__head card__head--tight">
+        <span class="card__title">Sesiones de Claude</span>
+        <button id="register-session-btn" type="button" class="btn btn--secondary btn--xs" title="Guardar la sesión actual de claude.ai para cambiar rápido sin cambiar de pestaña">
+          + Registrar sesión
+        </button>
+      </div>
+
+      <label class="option-row option-row--compact" style="margin-bottom: 6px;" title="Al agotar la cuota en una cuenta, cambia automáticamente a otra cuenta registrada, recarga la misma pestaña y traslada el chat (.md)">
+        <div class="option-row__text">
+          <strong>Auto-cambiar cuenta</strong>
+          <span>Cambia sesión, recarga y traslada el chat al agotar cuota</span>
+        </div>
+        <span class="switch">
+          <input id="auto-rotate-toggle" type="checkbox" checked />
+          <span class="switch__track" aria-hidden="true"></span>
+          <span id="auto-rotate-state" class="switch__state">Activado</span>
+        </span>
+      </label>
+
+      <!-- Warning de confirmación antes de guardar cookies -->
+      <div id="register-warning-box" class="session-warning" hidden>
+        <div class="session-warning__title">⚠ Advertencia de seguridad</div>
+        <p class="session-warning__text">
+          Al aceptar, se guardarán <strong>localmente en este navegador</strong> las cookies de sesión de tu cuenta actual de <code>claude.ai</code> para poder cambiar de cuenta automáticamente en la misma pestaña. Nunca se envían a servidores externos ni a la CLI, pero cualquiera con acceso a este perfil de Chrome podrá usarlas.
+        </p>
+        <input
+          id="register-session-label"
+          class="session-warning__input"
+          type="text"
+          maxlength="40"
+          placeholder="Nombre opcional (si se deja vacío usa tu usuario de Claude)"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <div class="session-warning__actions">
+          <button id="register-accept-btn" type="button" class="btn btn--primary btn--xs">
+            Aceptar
+          </button>
+          <button id="register-reject-btn" type="button" class="btn btn--ghost btn--xs">
+            Rechazar
+          </button>
+        </div>
+      </div>
+
+      <div id="saved-sessions-list" class="sessions-list">
+        <div class="sessions-empty">No hay sesiones registradas todavía.</div>
+      </div>
+    </section>
   </div>
 
   <script src="./shared.js"></script>

@@ -230,6 +230,26 @@ export interface ClaudeModelsState {
   updatedAt: string | null;
 }
 
+export interface SavedClaudeAccount {
+  id: string;
+  label: string;
+  plan: string;
+  cookieCount: number;
+  isActive: boolean;
+  rateLimited?: boolean;
+  rateLimitReset?: string | null;
+  rateLimitedUntil?: string | null;
+  savedAt: string;
+}
+
+export interface AutoRotateStatusInfo {
+  status: 'idle' | 'starting' | 'completed' | 'all_exhausted';
+  message: string;
+  fromLabel?: string;
+  toLabel?: string;
+  updatedAt: string;
+}
+
 export interface ClaudeRateLimitInfo {
   reached: boolean;
   message: string;
@@ -362,6 +382,9 @@ export interface BridgeSnapshot {
   remoteState: RemoteClaudeState | null;
   claudeSessions: ClaudeSessionTarget[];
   activeSessionKey: string | null;
+  savedAccounts: SavedClaudeAccount[];
+  autoRotateAccount: boolean;
+  autoRotateEvent: AutoRotateStatusInfo | null;
   claudeModels: ClaudeModelsState;
   pendingOutgoing: RemoteOutboxMessage[];
   mcpEnabled: boolean;

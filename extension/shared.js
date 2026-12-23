@@ -12,6 +12,7 @@
     autoApprove: false,
     autoCommand: true,
     autoSend: true,
+    autoRotateAccount: true,
     maxChainSteps: DEFAULT_MAX_CHAIN_STEPS,
   };
 
@@ -93,6 +94,10 @@
       autoApprove: typeof src.autoApprove === 'boolean' ? src.autoApprove : DEFAULT_CONFIG.autoApprove,
       autoCommand: typeof src.autoCommand === 'boolean' ? src.autoCommand : DEFAULT_CONFIG.autoCommand,
       autoSend: typeof src.autoSend === 'boolean' ? src.autoSend : DEFAULT_CONFIG.autoSend,
+      autoRotateAccount:
+        typeof src.autoRotateAccount === 'boolean'
+          ? src.autoRotateAccount
+          : DEFAULT_CONFIG.autoRotateAccount,
       maxChainSteps: normalizeMaxChain(src.maxChainSteps ?? DEFAULT_CONFIG.maxChainSteps),
     };
   }
