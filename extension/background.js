@@ -969,12 +969,31 @@ async function deleteSavedClaudeAccount(accountId) {
   };
 }
 
-async function clearClaudeTabWebStorage(tabId) {
+async function clearClaudeOriginStorage(tabId) {
+  // 1) Borrar localStorage, IndexedDB, Cache Storage y Service Workers EXCLUSIVAMENTE de https://claude.ai
+  //    Evita que queden auth:last-signout ("forced"), orgUuid/accountUuid o caché de React Query de otra cuenta.
+  if (typeof chrome !== 'undefined' && chrome.browsingData && chrome.browsingData.remove) {
+    try {
+      await chrome.browsingData.remove(
+        { origins: ['https://claude.ai'] },
+        {
+          localStorage: true,
+          indexedDB: true,
+          cacheStorage: true,
+          serviceWorkers: true,
+        },
+      );
+      return;
+    } catch {
+      // Fallback al script en pestaña si browsingData no está disponible
+    }
+  }
+
   if (typeof tabId !== 'number' || !chrome?.scripting?.executeScript) return;
   try {
     await chrome.scripting.executeScript({
       target: { tabId },
-      func: () => {
+      func: async () => {
         try {
           localStorage.clear();
         } catch {
@@ -985,10 +1004,31 @@ async function clearClaudeTabWebStorage(tabId) {
         } catch {
           // Ignorar
         }
+        try {
+          if (indexedDB && typeof indexedDB.databases === 'function') {
+            const dbs = await indexedDB.databases();
+            for (const db of dbs) {
+              if (db && db.name) indexedDB.deleteDatabase(db.name);
+            }
+          }
+        } catch {
+          // Ignorar
+        }
       },
     });
   } catch {
     // La pestaña puede no estar en claude.ai todavía
+  }
+}
+
+async function parkTabOnBlank(tabId) {
+  if (typeof tabId !== 'number' || !chrome?.tabs?.update) return;
+  try {
+    await chrome.tabs.update(tabId, { url: 'about:blank' });
+    // Dar tiempo a descargar el JS de la cuenta anterior para que no escriba auth:last-signout al salir
+    await new Promise((r) => setTimeout(r, 180));
+  } catch {
+    // Ignorar
   }
 }
 
@@ -1014,7 +1054,6 @@ async function clearLocalClaudeCookiesOnly() {
 
 // Limpia cookies y storage local SIN llamar al logout de Anthropic (no revoca las cuentas ya registradas)
 async function prepareCleanLoginForAnotherAccount({ targetTabId = null } = {}) {
-  await clearLocalClaudeCookiesOnly();
   const resolvedTabId = await resolveTargetClaudeTabId(targetTabId);
   let tabId = resolvedTabId;
   if (tabId !== null) {
@@ -1025,7 +1064,15 @@ async function prepareCleanLoginForAnotherAccount({ targetTabId = null } = {}) {
       oldSt.convSwitchedAt = Date.now();
     }
     tabConversations.delete(tabId);
-    await clearClaudeTabWebStorage(tabId);
+    // 1) Detener el JS de Claude aparcando la pestaña en about:blank
+    await parkTabOnBlank(tabId);
+  }
+  // 2) Limpiar storage (localStorage, IndexedDB, Cache, SW) y cookies locales de claude.ai
+  await clearClaudeOriginStorage(tabId);
+  await clearLocalClaudeCookiesOnly();
+
+  // 3) Abrir login limpio
+  if (tabId !== null) {
     try {
       await chrome.tabs.update(tabId, { url: 'https://claude.ai/login' });
     } catch {
@@ -1099,10 +1146,26 @@ async function switchSavedClaudeAccount(
     return { ok: false, error: 'La sesión guardada no existe o no tiene cookies válidas.' };
   }
 
-  // 1) Eliminar cookies actuales de sesión en claude.ai (preservando cookies de Cloudflare)
+  // 0) Aparcar la pestaña en about:blank ANTES de tocar cookies/storage para que el JS de la cuenta
+  //    anterior no dispare peticiones con cookies mezcladas ni escriba auth:last-signout ("forced")
+  const resolvedTabId = await resolveTargetClaudeTabId(targetTabId);
+  let activeTab = resolvedTabId;
+  if (activeTab !== null) {
+    const oldSt = tabStates[String(activeTab)];
+    if (oldSt) {
+      abortBatchesForTab(activeTab, oldSt.currentConvKey, 'Cambiaste de cuenta de Claude.');
+      oldSt.currentConvKey = null;
+      oldSt.convSwitchedAt = Date.now();
+    }
+    tabConversations.delete(activeTab);
+    await parkTabOnBlank(activeTab);
+  }
+
+  // 1) Limpiar storage de origen (localStorage, IndexedDB, Cache Storage, SW) y cookies de sesión
+  await clearClaudeOriginStorage(activeTab);
   await clearLocalClaudeCookiesOnly();
 
-  // 2) Restaurar todas las cookies guardadas de la cuenta elegida
+  // 2) Restaurar todas las cookies guardadas de la cuenta elegida (incluyendo __Host-*, routingHint, sessionKey, sessionKeyLC, ion-vk, lastActiveOrg)
   let restoredCount = 0;
   let sessionKeyRestored = false;
   for (const c of targetAcc.cookies) {
@@ -1149,7 +1212,6 @@ async function switchSavedClaudeAccount(
         if (c.name === 'sessionKey') sessionKeyRestored = true;
       }
     } catch {
-      // Reintento sin storeId/partitionKey si el formato antiguo no coincidía
       try {
         const retryDetails = { ...details };
         delete retryDetails.storeId;
@@ -1175,18 +1237,8 @@ async function switchSavedClaudeAccount(
 
   const publicList = await refreshPublicSavedAccounts();
 
-  // 3) Limpiar localStorage/sessionStorage de la cuenta anterior y abrir https://claude.ai/new
-  const resolvedTabId = await resolveTargetClaudeTabId(targetTabId);
-  let activeTab = resolvedTabId;
+  // 3) Cargar https://claude.ai/new limpio con las cookies ya establecidas
   if (activeTab !== null) {
-    const oldSt = tabStates[String(activeTab)];
-    if (oldSt) {
-      abortBatchesForTab(activeTab, oldSt.currentConvKey, 'Cambiaste de cuenta de Claude.');
-      oldSt.currentConvKey = null;
-      oldSt.convSwitchedAt = Date.now();
-    }
-    tabConversations.delete(activeTab);
-    await clearClaudeTabWebStorage(activeTab);
     try {
       await chrome.tabs.update(activeTab, { url: 'https://claude.ai/new' });
     } catch {

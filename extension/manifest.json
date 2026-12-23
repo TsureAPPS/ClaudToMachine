@@ -11,7 +11,8 @@
     "tabs",
     "scripting",
     "alarms",
-    "cookies"
+    "cookies",
+    "browsingData"
   ],
   "host_permissions": [
     "http://127.0.0.1/*",
