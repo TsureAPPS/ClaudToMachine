@@ -413,7 +413,7 @@
   if (cleanLoginBtn) {
     cleanLoginBtn.addEventListener('click', async () => {
       cleanLoginBtn.disabled = true;
-      setStatus('Limpiando cookies locales (sin revocar sesiones guardadas)...', 'warn');
+      setStatus('Abriendo login sin cerrar sesión en Claude...', 'warn');
       try {
         const res = await sendBgMessage({
           type: 'CTM_BG_ACCOUNTS_CLEAN_LOGIN',
@@ -421,9 +421,9 @@
         });
         if (res.ok) {
           renderSavedSessions(res.accounts || []);
-          setStatus('Listo: inicia sesión en claude.ai/login y pulsa "+ Registrar sesión" ✓', 'ok');
+          setStatus('Inicia sesión con tu otra cuenta y pulsa "+ Registrar sesión" ✓', 'ok');
         } else {
-          setStatus(res.error || 'No se pudo preparar el login limpio.', 'err');
+          setStatus(res.error || 'No se pudo abrir el login sin logout.', 'err');
         }
       } finally {
         cleanLoginBtn.disabled = false;

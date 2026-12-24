@@ -1021,15 +1021,37 @@ async function clearClaudeOriginStorage(tabId) {
   }
 }
 
-async function parkTabOnBlank(tabId) {
-  if (typeof tabId !== 'number' || !chrome?.tabs?.update) return;
-  try {
-    await chrome.tabs.update(tabId, { url: 'about:blank' });
-    // Dar tiempo a descargar el JS de la cuenta anterior para que no escriba auth:last-signout al salir
-    await new Promise((r) => setTimeout(r, 180));
-  } catch {
-    // Ignorar
+async function parkAllClaudeTabsOnBlank(primaryTabId) {
+  const parkedExtraTabIds = [];
+  const allTabs =
+    chrome?.tabs?.query ? await chrome.tabs.query({ url: 'https://claude.ai/*' }).catch(() => []) : [];
+  const idsToPark = new Set();
+  if (typeof primaryTabId === 'number') idsToPark.add(primaryTabId);
+  for (const t of allTabs) {
+    if (typeof t?.id === 'number') {
+      idsToPark.add(t.id);
+      if (t.id !== primaryTabId) parkedExtraTabIds.push(t.id);
+    }
   }
+  for (const tid of idsToPark) {
+    const oldSt = tabStates[String(tid)];
+    if (oldSt) {
+      abortBatchesForTab(tid, oldSt.currentConvKey, 'Cambiando sesión de Claude.');
+      oldSt.currentConvKey = null;
+      oldSt.convSwitchedAt = Date.now();
+    }
+    tabConversations.delete(tid);
+    try {
+      await chrome.tabs.update(tid, { url: 'about:blank' });
+    } catch {
+      // Ignorar
+    }
+  }
+  if (idsToPark.size > 0) {
+    // Dar tiempo a descargar el JS de todas las pestañas de Claude para evitar peticiones mezcladas o auth:last-signout
+    await new Promise((r) => setTimeout(r, 220));
+  }
+  return parkedExtraTabIds;
 }
 
 async function clearLocalClaudeCookiesOnly() {
@@ -1040,14 +1062,21 @@ async function clearLocalClaudeCookiesOnly() {
       c.secure || c.name.startsWith('__Secure-') || c.name.startsWith('__Host-') ? 'https' : 'http';
     const removeUrl = `${proto}://${cleanHost}${c.path || '/'}`;
     try {
-      await chrome.cookies.remove({
+      const removed = await chrome.cookies.remove({
         url: removeUrl,
         name: c.name,
         ...(c.storeId ? { storeId: c.storeId } : {}),
         ...(c.partitionKey ? { partitionKey: c.partitionKey } : {}),
       });
+      if (!removed && (c.storeId || c.partitionKey)) {
+        await chrome.cookies.remove({ url: removeUrl, name: c.name });
+      }
     } catch {
-      // Continuar
+      try {
+        await chrome.cookies.remove({ url: removeUrl, name: c.name });
+      } catch {
+        // Continuar
+      }
     }
   }
 }
@@ -1056,22 +1085,13 @@ async function clearLocalClaudeCookiesOnly() {
 async function prepareCleanLoginForAnotherAccount({ targetTabId = null } = {}) {
   const resolvedTabId = await resolveTargetClaudeTabId(targetTabId);
   let tabId = resolvedTabId;
-  if (tabId !== null) {
-    const oldSt = tabStates[String(tabId)];
-    if (oldSt) {
-      abortBatchesForTab(tabId, oldSt.currentConvKey, 'Limpiando sesión local para iniciar otra cuenta.');
-      oldSt.currentConvKey = null;
-      oldSt.convSwitchedAt = Date.now();
-    }
-    tabConversations.delete(tabId);
-    // 1) Detener el JS de Claude aparcando la pestaña en about:blank
-    await parkTabOnBlank(tabId);
-  }
+  // 1) Detener el JS de TODAS las pestañas de Claude aparcándolas en about:blank
+  await parkAllClaudeTabsOnBlank(tabId);
   // 2) Limpiar storage (localStorage, IndexedDB, Cache, SW) y cookies locales de claude.ai
   await clearClaudeOriginStorage(tabId);
   await clearLocalClaudeCookiesOnly();
 
-  // 3) Abrir login limpio
+  // 3) Abrir login limpio sin desencadenar /api/auth/logout
   if (tabId !== null) {
     try {
       await chrome.tabs.update(tabId, { url: 'https://claude.ai/login' });
@@ -1092,7 +1112,7 @@ async function waitForClaudeTabReadyOrLimited(tabId, timeoutMs = 16_000) {
   while (Date.now() < deadline) {
     try {
       const tab = await chrome.tabs.get(tabId);
-      if (tab && typeof tab.url === 'string' && /\/login(?:[/?#]|$)/i.test(tab.url)) {
+      if (tab && typeof tab.url === 'string' && /\/(?:login|logout)(?:[/?#]|$)/i.test(tab.url)) {
         return { ready: false, rateLimit: null, redirectedToLogin: true };
       }
     } catch {
@@ -1101,7 +1121,7 @@ async function waitForClaudeTabReadyOrLimited(tabId, timeoutMs = 16_000) {
     try {
       const ping = await CTM.sendMessageToClaudeTab(tabId, { type: 'CLAUDE_PING' });
       if (ping && ping.ok) {
-        if (typeof ping.url === 'string' && /\/login(?:[/?#]|$)/i.test(ping.url)) {
+        if (typeof ping.url === 'string' && /\/(?:login|logout)(?:[/?#]|$)/i.test(ping.url)) {
           return { ready: false, rateLimit: null, redirectedToLogin: true };
         }
         if (ping.rateLimit && ping.rateLimit.reached) {
@@ -1113,7 +1133,11 @@ async function waitForClaudeTabReadyOrLimited(tabId, timeoutMs = 16_000) {
           const confirmPing = await CTM.sendMessageToClaudeTab(tabId, { type: 'CLAUDE_PING' }).catch(
             () => null,
           );
-          if (confirmPing && typeof confirmPing.url === 'string' && /\/login(?:[/?#]|$)/i.test(confirmPing.url)) {
+          if (
+            confirmPing &&
+            typeof confirmPing.url === 'string' &&
+            /\/(?:login|logout)(?:[/?#]|$)/i.test(confirmPing.url)
+          ) {
             return { ready: false, rateLimit: null, redirectedToLogin: true };
           }
           if (confirmPing && confirmPing.ok && confirmPing.rateLimit && confirmPing.rateLimit.reached) {
@@ -1146,20 +1170,10 @@ async function switchSavedClaudeAccount(
     return { ok: false, error: 'La sesión guardada no existe o no tiene cookies válidas.' };
   }
 
-  // 0) Aparcar la pestaña en about:blank ANTES de tocar cookies/storage para que el JS de la cuenta
-  //    anterior no dispare peticiones con cookies mezcladas ni escriba auth:last-signout ("forced")
+  // 0) Aparcar TODAS las pestañas de Claude en about:blank ANTES de tocar cookies/storage
   const resolvedTabId = await resolveTargetClaudeTabId(targetTabId);
   let activeTab = resolvedTabId;
-  if (activeTab !== null) {
-    const oldSt = tabStates[String(activeTab)];
-    if (oldSt) {
-      abortBatchesForTab(activeTab, oldSt.currentConvKey, 'Cambiaste de cuenta de Claude.');
-      oldSt.currentConvKey = null;
-      oldSt.convSwitchedAt = Date.now();
-    }
-    tabConversations.delete(activeTab);
-    await parkTabOnBlank(activeTab);
-  }
+  await parkAllClaudeTabsOnBlank(activeTab);
 
   // 1) Limpiar storage de origen (localStorage, IndexedDB, Cache Storage, SW) y cookies de sesión
   await clearClaudeOriginStorage(activeTab);
@@ -1266,7 +1280,7 @@ async function switchSavedClaudeAccount(
     if (check.redirectedToLogin) {
       sessionExpired = true;
       transferError =
-        `La sesión de "${targetAcc.label}" expiró o fue revocada (si pulsaste "Cerrar sesión" en Claude, la cookie se invalida en el servidor). Usa "Login limpio" en el popup en vez de Cerrar sesión, inicia sesión y vuelve a registrarla.`;
+        `La sesión de "${targetAcc.label}" expiró o fue revocada (si pulsaste "Cerrar sesión" en Claude, la cookie se invalida en el servidor). Usa "¿Registrar una nueva sesión?" en el popup en vez de Cerrar sesión, inicia sesión y vuelve a registrarla.`;
     } else if (check.rateLimit && check.rateLimit.reached) {
       targetRateLimited = true;
       targetRateLimit = check.rateLimit;

@@ -144,7 +144,7 @@ const SLASH_COMMANDS: Array<{
 }> = [
   { command: '/config', aliases: ['/menu'], description: 'Abrir menú de configuración (MCP, ACP, Skills, LOG)' },
   { command: '/sessions', aliases: ['/sesiones', '/tabs', '/ventanas', '/switch'], description: 'Elegir ventana/navegador/pestaña de Claude y trasladar chat (.md)' },
-  { command: '/accounts', aliases: ['/cuentas', '/cuenta', '/account'], description: 'Cambiar de cuenta guardada en la misma pestaña (por cookies)' },
+  { command: '/change', aliases: ['/cambiar', '/accounts', '/cuentas', '/cuenta', '/account'], description: 'Cambiar de sesión guardada (/change, /change 2, /change next [-t])' },
   { command: '/transfer', aliases: ['/trasladar', '/migrar', '/handoff'], description: 'Recopilar chat actual en .md e inyectarlo en otra sesión de Claude' },
   { command: '/model', aliases: ['/modelo', '/models'], description: 'Consultar o cambiar el modelo de Claude Web' },
   { command: '/esfuerzo', aliases: ['/effort'], description: 'Consultar o cambiar el esfuerzo (Bajo, Medio, Alto, Extra, Máx)' },
@@ -817,6 +817,44 @@ export function ClaudToMachineApp({
     return false;
   };
 
+  const executeAccountSwitch = (
+    picked: { id: string; label: string } | null,
+    transferCurrentChat: boolean,
+    autoSend: boolean,
+  ) => {
+    if (!picked || accountSwitching) return;
+    setAccountSwitching(true);
+    setNotice(
+      transferCurrentChat
+        ? `Cambiando a "${picked.label}" y trasladando chat (.md)...`
+        : `Cambiando sesión de Claude a "${picked.label}"...`,
+    );
+    void controller
+      .switchClaudeAccount(picked.id, { transferCurrentChat, autoSend })
+      .then((res) => {
+        if (res.ok) {
+          setAccountPickerOpen(false);
+          setHiddenMessageCount(0);
+          setScrollOffset(0);
+          if (transferCurrentChat && res.transferred) {
+            setAwaitingReplyBaseCount(0);
+            setNotice(
+              `✓ Sesión cambiada a "${picked.label}" y chat trasladado (${res.messageCount || 0} turnos)${autoSend ? ' ✓' : ' (pegado)'}`,
+            );
+          } else if (transferCurrentChat && res.transferError) {
+            setNotice(`Sesión cambiada a "${picked.label}", pero: ${res.transferError}`);
+          } else {
+            setNotice(`✓ Sesión cambiada a "${picked.label}" en la misma pestaña`);
+          }
+        } else {
+          setNotice(`Error: ${res.error || 'No se pudo cambiar la sesión'}`);
+        }
+      })
+      .finally(() => {
+        setAccountSwitching(false);
+      });
+  };
+
   const handleRemoteSubmit = (rawText: string) => {
     const trimmed = rawText.trim();
     if (!trimmed) return;
@@ -847,6 +885,8 @@ export function ClaudToMachineApp({
         return;
       }
       if (
+        cmd === '/change' ||
+        cmd === '/cambiar' ||
         cmd === '/accounts' ||
         cmd === '/cuentas' ||
         cmd === '/cuenta' ||
@@ -859,13 +899,71 @@ export function ClaudToMachineApp({
         setSessionPickerMode(null);
         controller.requestRemoteSync();
         const accounts = snapshot.savedAccounts;
-        const otherIdx = accounts.findIndex((a) => !a.isActive);
-        setAccountPickerIndex(otherIdx >= 0 ? otherIdx : 0);
+        const rawTokens = trimmed.split(/\s+/).slice(1);
+        const wantsTransfer = rawTokens.some(
+          (tok) => tok === '-t' || tok === '--transfer' || tok === '--trasladar',
+        );
+        const wantsPasteOnly = rawTokens.some((tok) => tok === '-p' || tok === '--paste');
+        const targetQuery = rawTokens
+          .filter(
+            (tok) =>
+              tok !== '-t' &&
+              tok !== '--transfer' &&
+              tok !== '--trasladar' &&
+              tok !== '-p' &&
+              tok !== '--paste',
+          )
+          .join(' ')
+          .trim();
+
+        if (targetQuery) {
+          if (accounts.length === 0) {
+            setNotice('No hay sesiones registradas. Ábrelas en el popup de la extensión (+ Registrar sesión).');
+            return;
+          }
+          let targetAcc = null as (typeof accounts)[number] | null;
+          const qLower = targetQuery.toLowerCase();
+          if (qLower === 'next' || qLower === 'siguiente' || qLower === 'sig') {
+            const activeIdx = accounts.findIndex((a) => a.isActive);
+            const ordered =
+              activeIdx >= 0
+                ? [...accounts.slice(activeIdx + 1), ...accounts.slice(0, activeIdx)]
+                : [...accounts];
+            targetAcc =
+              ordered.find((a) => !a.isActive && !a.rateLimited) ||
+              ordered.find((a) => !a.isActive) ||
+              ordered[0] ||
+              null;
+          } else if (/^\d+$/.test(targetQuery)) {
+            const numIdx = Number.parseInt(targetQuery, 10) - 1;
+            if (numIdx >= 0 && numIdx < accounts.length) {
+              targetAcc = accounts[numIdx] ?? null;
+            }
+          } else {
+            targetAcc =
+              accounts.find((a) => a.label.toLowerCase() === qLower) ||
+              accounts.find((a) => a.label.toLowerCase().includes(qLower)) ||
+              null;
+          }
+
+          if (!targetAcc) {
+            setNotice(
+              `No encontré la sesión "${targetQuery}". Usa /change para ver la lista (${accounts.length} guardadas).`,
+            );
+            return;
+          }
+          executeAccountSwitch(targetAcc, wantsTransfer || wantsPasteOnly, !wantsPasteOnly);
+          return;
+        }
+
+        const otherIdx = accounts.findIndex((a) => !a.isActive && !a.rateLimited);
+        const fallbackIdx = otherIdx >= 0 ? otherIdx : accounts.findIndex((a) => !a.isActive);
+        setAccountPickerIndex(fallbackIdx >= 0 ? fallbackIdx : 0);
         setAccountPickerOpen(true);
         setNotice(
           accounts.length > 0
-            ? `${accounts.length} cuenta(s) registrada(s) · Enter cambiar · t cambiar + trasladar (.md)`
-            : 'Registra cuentas desde el popup de la extensión (+ Registrar sesión)',
+            ? `${accounts.length} sesión(es) registrada(s) · Enter cambiar · t cambiar + trasladar (.md)`
+            : 'Registra sesiones desde el popup de la extensión (+ Registrar sesión)',
         );
         return;
       }
@@ -2453,44 +2551,14 @@ export function ClaudToMachineApp({
         return;
       }
 
-      // Selector interactivo de CUENTAS guardadas por cookies (/accounts)
+      // Selector interactivo de CUENTAS/SESIONES guardadas por cookies (/change, /accounts)
       if (accountPickerOpen) {
         const accounts = snapshot.savedAccounts;
         const safeIdx = accounts.length > 0 ? Math.min(accountPickerIndex, accounts.length - 1) : 0;
         const picked = accounts[safeIdx] ?? null;
 
         const runAccountSwitch = (transferCurrentChat: boolean, autoSend: boolean) => {
-          if (!picked || accountSwitching) return;
-          setAccountSwitching(true);
-          setNotice(
-            transferCurrentChat
-              ? `Cambiando a "${picked.label}" y trasladando chat (.md)...`
-              : `Cambiando sesión de Claude a "${picked.label}"...`,
-          );
-          void controller
-            .switchClaudeAccount(picked.id, { transferCurrentChat, autoSend })
-            .then((res) => {
-              if (res.ok) {
-                setAccountPickerOpen(false);
-                setHiddenMessageCount(0);
-                setScrollOffset(0);
-                if (transferCurrentChat && res.transferred) {
-                  setAwaitingReplyBaseCount(0);
-                  setNotice(
-                    `✓ Cuenta cambiada a "${picked.label}" y chat trasladado (${res.messageCount || 0} turnos)${autoSend ? ' ✓' : ' (pegado)'}`,
-                  );
-                } else if (transferCurrentChat && res.transferError) {
-                  setNotice(`Cuenta cambiada a "${picked.label}", pero: ${res.transferError}`);
-                } else {
-                  setNotice(`✓ Sesión cambiada a "${picked.label}" en la misma pestaña`);
-                }
-              } else {
-                setNotice(`Error: ${res.error || 'No se pudo cambiar la cuenta'}`);
-              }
-            })
-            .finally(() => {
-              setAccountSwitching(false);
-            });
+          executeAccountSwitch(picked, transferCurrentChat, autoSend);
         };
 
         if (key.escape) {
@@ -4677,7 +4745,7 @@ export function ClaudToMachineApp({
               <>
                 Otra cuenta lista: <Text color={THEME.ok} bold>{fallbackSavedAccount.label}</Text>{' '}
                 {snapshot.autoRotateAccount ? '(auto-cambio activo) · ' : '· '}
-                <Text color={THEME.accent} bold>/accounts</Text> + <Text color={THEME.text} bold>t</Text> para cambiar y trasladar (.md)
+                <Text color={THEME.accent} bold>/change</Text> + <Text color={THEME.text} bold>t</Text> para cambiar y trasladar (.md)
               </>
             ) : fallbackAvailableSession ? (
               <>
@@ -5105,6 +5173,7 @@ export function ClaudToMachineApp({
                       <Text color={focused ? THEME.accent : THEME.muted} bold={focused}>
                         {focused ? '❯ ' : '  '}
                       </Text>
+                      <Text color={THEME.muted}>{idx + 1}. </Text>
                       <Text color={acc.isActive ? THEME.ok : THEME.muted}>
                         {acc.isActive ? '● ' : '○ '}
                       </Text>
