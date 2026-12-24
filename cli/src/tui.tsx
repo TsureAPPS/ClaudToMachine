@@ -14,6 +14,7 @@ import {
   MCP_TOOL_DEFINITIONS,
 } from './mcp.ts';
 import type { BridgeController } from './server.ts';
+import { estimateRemainingTurns } from './usage-calibration.ts';
 import {
   APP_NAME,
   APP_VERSION,
@@ -296,6 +297,15 @@ function computeEstimatedUsage(snapshot: BridgeSnapshot): {
   effortLabel: string;
   effortMultiplier: number;
   weightedTokens: number;
+  estimatedWeightedLimit: number;
+  quotaPct: number;
+  calibrated: boolean;
+  sampleCount: number;
+  confidence: number;
+  lastSampleWeighted: number | null;
+  currentConvCleanEligible: boolean;
+  currentConvSampleRecorded: boolean;
+  estimatedRemainingTurns: number | null;
 } {
   const rs = snapshot.remoteState;
   const rawModel = rs?.currentModel || snapshot.claudeModels.currentModel || 'Sonnet';
@@ -370,6 +380,18 @@ function computeEstimatedUsage(snapshot: BridgeSnapshot): {
   const contextLimit = 200_000;
   const contextPct = Math.min(100, (stats.contextTokens / contextLimit) * 100);
   const weightedTokens = Math.round(stats.cumulativeTokens * modelWeight * effortMultiplier);
+  const cal = snapshot.usageCalibration;
+  const estimatedWeightedLimit = Math.max(10_000, cal?.estimatedWeightedLimit || 120_000);
+  const quotaPct = Math.min(100, (weightedTokens / estimatedWeightedLimit) * 100);
+  const remainingTurns = estimateRemainingTurns({
+    contextTokens: stats.contextTokens,
+    weightedTokens,
+    estimatedWeightedLimit,
+    humanTurns: stats.humanTurns,
+    assistantTurns: stats.assistantTurns,
+    modelWeight,
+    effortMultiplier,
+  });
 
   return {
     ...stats,
@@ -380,6 +402,15 @@ function computeEstimatedUsage(snapshot: BridgeSnapshot): {
     effortLabel,
     effortMultiplier,
     weightedTokens,
+    estimatedWeightedLimit,
+    quotaPct,
+    calibrated: Boolean(cal?.calibrated),
+    sampleCount: cal?.sampleCount ?? 0,
+    confidence: cal?.confidence ?? 0,
+    lastSampleWeighted: cal?.lastSampleWeighted ?? null,
+    currentConvCleanEligible: Boolean(cal?.currentConvCleanEligible),
+    currentConvSampleRecorded: Boolean(cal?.currentConvSampleRecorded),
+    estimatedRemainingTurns: remainingTurns,
   };
 }
 
@@ -974,13 +1005,20 @@ export function ClaudToMachineApp({
         cmd === '/limites' ||
         cmd === '/limits'
       ) {
+        const sub = (trimmed.split(/\s+/)[1] || '').toLowerCase();
+        if (sub === 'reset' || sub === 'clear' || sub === 'reiniciar') {
+          controller.resetUsageCalibration();
+          setNotice('Calibración adaptativa de cuota reiniciada a valores base.');
+          return;
+        }
         setHelpOpen(false);
         setModelPickerOpen(false);
         setEffortPickerOpen(false);
         setSessionPickerMode(null);
+        setAccountPickerOpen(false);
         controller.requestRemoteSync();
         setUsagePanelOpen((prev) => !prev);
-        setNotice('Estimación local de tokens y consumo acumulado · Esc cerrar');
+        setNotice('Consumo estimado y calibración adaptativa · c reiniciar cal. · Esc cerrar');
         return;
       }
       if (
@@ -1507,7 +1545,7 @@ export function ClaudToMachineApp({
     !effortPickerOpen &&
     !sessionPickerMode &&
     !accountPickerOpen
-      ? 9
+      ? 11
       : 0;
   const helpCardRows =
     helpOpen &&
@@ -2620,6 +2658,11 @@ export function ClaudToMachineApp({
         if (input.toLowerCase() === 'r') {
           controller.requestRemoteSync();
           setNotice('Recalculando consumo desde la pestaña de Claude...');
+          return;
+        }
+        if (input.toLowerCase() === 'c') {
+          controller.resetUsageCalibration();
+          setNotice('Calibración adaptativa reiniciada (0 muestras reales).');
           return;
         }
         if (input.toLowerCase() === 'm') {
@@ -5205,6 +5248,12 @@ export function ClaudToMachineApp({
       ) : usagePanelOpen ? (
         (() => {
           const u = computeEstimatedUsage(snapshot);
+          const quotaColor =
+            activeRateLimit || u.quotaPct >= 82
+              ? THEME.err
+              : u.quotaPct >= 55
+                ? THEME.warn
+                : THEME.ok;
           const ctxColor =
             u.contextPct >= 65 ? THEME.err : u.contextPct >= 30 ? THEME.warn : THEME.ok;
           const multColor = u.effortMultiplier >= 2.2 ? THEME.warn : THEME.ai;
@@ -5216,21 +5265,33 @@ export function ClaudToMachineApp({
               borderTop={false}
               borderRight={false}
               borderBottom={false}
-              borderColor={ctxColor}
+              borderColor={quotaColor}
               paddingLeft={2}
               flexDirection="column"
             >
               <Box justifyContent="space-between">
-                <Text color={activeRateLimit ? THEME.err : ctxColor} bold wrap="truncate-end">
+                <Text color={activeRateLimit ? THEME.err : quotaColor} bold wrap="truncate-end">
                   {activeRateLimit
                     ? `⚠ Cuota agotada${activeRateLimit.resetTime ? ` · vuelve ${activeRateLimit.resetTime}` : ''}`
-                    : '◆ Consumo estimado (local)'}{' '}
+                    : u.calibrated
+                      ? `◆ Cuota estimada (calibrada · ${u.sampleCount}×)`
+                      : '◆ Cuota estimada (base)'}{' '}
                   <Text color={THEME.muted} bold={false}>
-                    · {truncateLine(u.modelName, 24)} · Esfuerzo: {u.effortLabel} ({u.effortMultiplier}×)
+                    · {truncateLine(u.modelName, 22)} · {u.effortLabel} ({u.effortMultiplier}×)
                   </Text>
                 </Text>
-                <Text color={THEME.muted}>r recalcular · esc cerrar</Text>
+                <Text color={THEME.muted}>r recalc · c reset · esc cerrar</Text>
               </Box>
+              <Text wrap="truncate-end">
+                <Text color={THEME.muted}>Cuota de sesión:    </Text>
+                <Text color={quotaColor} bold>
+                  ~{formatCompactTokens(u.weightedTokens)} / ~{formatCompactTokens(u.estimatedWeightedLimit)} equiv. ({u.quotaPct.toFixed(1)}%)
+                </Text>
+                <Text color={quotaColor}>  {buildUsageBar(activeRateLimit ? 100 : u.quotaPct, 18)}</Text>
+                {!activeRateLimit && u.estimatedRemainingTurns !== null ? (
+                  <Text color={THEME.muted}>  (~{u.estimatedRemainingTurns} turnos)</Text>
+                ) : null}
+              </Text>
               <Text wrap="truncate-end">
                 <Text color={THEME.muted}>Contexto del chat:  </Text>
                 <Text color={ctxColor} bold>
@@ -5241,14 +5302,9 @@ export function ClaudToMachineApp({
               <Text wrap="truncate-end">
                 <Text color={THEME.muted}>Acumulado en chat:  </Text>
                 <Text color={THEME.text} bold>~{formatCompactTokens(u.cumulativeTokens)} tokens</Text>
-                <Text color={THEME.muted}> (re-lectura acumulada · peso </Text>
+                <Text color={THEME.muted}> (re-lectura · peso </Text>
                 <Text color={multColor} bold>~{formatCompactTokens(u.weightedTokens)} equiv.</Text>
-                <Text color={THEME.muted}>)</Text>
-              </Text>
-              <Text wrap="truncate-end">
-                <Text color={THEME.muted}>Próximo mensaje:    </Text>
-                <Text color={THEME.warn}>~{formatCompactTokens(u.contextTokens)} tokens</Text>
-                <Text color={THEME.muted}> de entrada al enviar 1 turno más</Text>
+                <Text color={THEME.muted}> · próx. +{formatCompactTokens(u.contextTokens)})</Text>
               </Text>
               <Text wrap="truncate-end">
                 <Text color={THEME.muted}>Texto visible:      </Text>
@@ -5256,11 +5312,31 @@ export function ClaudToMachineApp({
                   {u.humanTurns} tú / {u.assistantTurns} Claude · {u.totalWords.toLocaleString('es-ES')} palabras · {u.totalChars.toLocaleString('es-ES')} chars (÷{u.avgDivisor})
                 </Text>
               </Text>
-              <Text color={THEME.muted} wrap="truncate-end">
-                Nota: estimado sobre texto visible (no incluye razonamiento oculto ni cuota real de tu cuenta).
+              <Text wrap="truncate-end">
+                <Text color={THEME.muted}>Calibración real:   </Text>
+                {u.calibrated ? (
+                  <Text color={THEME.ok}>
+                    {u.sampleCount} sesión(es) limpia(s) · conf. {u.confidence}%
+                    {u.lastSampleWeighted ? ` · último límite ~${formatCompactTokens(u.lastSampleWeighted)}` : ''}
+                  </Text>
+                ) : (
+                  <Text color={THEME.muted}>
+                    esperando 1ª sesión nueva desde terminal que alcance límite
+                  </Text>
+                )}
+              </Text>
+              <Text wrap="truncate-end">
+                <Text color={THEME.muted}>Esta sesión:        </Text>
+                {u.currentConvSampleRecorded ? (
+                  <Text color={THEME.ok} bold>✓ Muestra real registrada para refinar futuras estimaciones</Text>
+                ) : u.currentConvCleanEligible ? (
+                  <Text color={THEME.ok}>● Sesión nueva desde terminal (calibrará automáticamente si llega al límite)</Text>
+                ) : (
+                  <Text color={THEME.muted}>○ Chat previo/web (excluido para no contaminar la calibración)</Text>
+                )}
               </Text>
               <Text color={THEME.muted} wrap="truncate-end">
-                <Text color={THEME.text}>m</Text> cambiar modelo  ·  <Text color={THEME.text}>e</Text> cambiar esfuerzo  ·  <Text color={THEME.text}>t</Text> /transfer a chat limpio  ·  <Text color={THEME.text}>esc</Text> cerrar
+                <Text color={THEME.text}>m</Text> modelo  ·  <Text color={THEME.text}>e</Text> esfuerzo  ·  <Text color={THEME.text}>t</Text> /transfer  ·  <Text color={THEME.text}>c</Text> reiniciar cal.  ·  <Text color={THEME.text}>esc</Text> cerrar
               </Text>
             </Box>
           );
@@ -5357,9 +5433,9 @@ export function ClaudToMachineApp({
           {(() => {
             const u = computeEstimatedUsage(snapshot);
             const usageColor =
-              u.contextPct >= 65
+              u.quotaPct >= 82 || u.contextPct >= 65
                 ? THEME.err
-                : u.contextPct >= 30 || u.effortMultiplier >= 4
+                : u.quotaPct >= 55 || u.contextPct >= 30 || u.effortMultiplier >= 4
                   ? THEME.warn
                   : THEME.muted;
             return (
@@ -5374,7 +5450,7 @@ export function ClaudToMachineApp({
                   <Text color={THEME.ok}>  · auto-CTM/ACP</Text>
                 ) : u.totalMessages > 0 ? (
                   <Text color={usageColor}>
-                    {`  · ~${formatCompactTokens(u.contextTokens)} ctx (~${formatCompactTokens(u.cumulativeTokens)} acum)`}
+                    {`  · ~${Math.round(u.quotaPct)}% cuota${u.calibrated ? ` (cal.${u.sampleCount}×)` : ''} · ~${formatCompactTokens(u.contextTokens)} ctx`}
                   </Text>
                 ) : null}
                 {'  ·  '}

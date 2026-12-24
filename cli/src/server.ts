@@ -8,6 +8,7 @@ import { detectShell, executeCommand } from './executor.ts';
 import { handleMcpJsonRpcRequest, type McpExecutionBridge } from './mcp.ts';
 import { clearActiveSession, writeActiveSession } from './session-store.ts';
 import { createSkillsManager, type SkillsController } from './skills.ts';
+import { UsageCalibrationManager } from './usage-calibration.ts';
 import {
   APP_NAME,
   APP_VERSION,
@@ -31,6 +32,7 @@ import {
   type SavedClaudeAccount,
   type ServerConfig,
   type TimedAutoApproveMode,
+  type UsageCalibrationSnapshot,
 } from './types.ts';
 
 const MAX_HISTORY = 50;
@@ -157,6 +159,7 @@ export interface BridgeController {
     error?: string;
   }>;
   setAutoRotateAccount(enabled: boolean): boolean;
+  resetUsageCalibration(): UsageCalibrationSnapshot;
   sendRemoteDockAction(
     action: 'approve' | 'reject' | 'pause' | 'reset' | 'resume',
     itemId?: string,
@@ -441,6 +444,7 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
   const mcpTasks: McpTaskItem[] = [];
   const acpAgent = createAcpAgentManager(config.cwd);
   const skillsManager = createSkillsManager(config.cwd);
+  const usageCalibration = new UsageCalibrationManager();
 
   function sanitizeBrowserTabs(raw: unknown): RawBrowserTabSummary[] {
     if (!Array.isArray(raw)) return [];
@@ -672,6 +676,7 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
       savedAccounts: getActiveSavedAccounts(),
       autoRotateAccount: getActiveAutoRotateEnabled(),
       autoRotateEvent: autoRotateEvent ? { ...autoRotateEvent } : null,
+      usageCalibration: usageCalibration.getSnapshot(),
       claudeModels: {
         ...claudeModels,
         models: claudeModels.models.map((m) => ({ ...m })),
@@ -760,10 +765,44 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
     }
   }
 
+  function pushUsageCalibrationToWs(targetWs?: ServerWebSocket<WsClientData>): void {
+    const cal = usageCalibration.getSnapshot();
+    const payload = {
+      type: 'remote_usage_calibration',
+      calibration: {
+        planBucket: cal.planBucket,
+        estimatedWeightedLimit: cal.estimatedWeightedLimit,
+        sampleCount: cal.sampleCount,
+        calibrated: cal.calibrated,
+        confidence: cal.confidence,
+        lastSampleWeighted: cal.lastSampleWeighted,
+        currentConvCleanEligible: cal.currentConvCleanEligible,
+      },
+    };
+    if (targetWs) {
+      try {
+        targetWs.send(JSON.stringify(payload));
+      } catch {
+        // Ignorar
+      }
+      return;
+    }
+    broadcastWs(payload);
+  }
+
   function applyRemoteState(next: RemoteClaudeState): void {
     remoteState = next;
     lastExtensionSeenAt = new Date().toISOString();
     pruneMirroredOutgoing(next);
+    const activeAcc = getActiveSavedAccounts().find((a) => a.isActive) ?? null;
+    const calRes = usageCalibration.observeRemoteState({
+      state: next,
+      activeAccount: activeAcc,
+      sessionKey: activeSessionKey,
+    });
+    if (calRes.recordedSample || calRes.eligibilityChanged) {
+      pushUsageCalibrationToWs();
+    }
     emit();
   }
 
@@ -1060,6 +1099,17 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
       return { ok: false, id, error: entry.error };
     }
 
+    // Marcar sesión como elegible para calibración real de cuota SOLO si empezó vacía (0 mensajes) desde la terminal
+    const activeAcc = getActiveSavedAccounts().find((a) => a.isActive) ?? null;
+    const markedClean = usageCalibration.markTerminalPromptSent({
+      currentState: remoteState,
+      activeAccount: activeAcc,
+      sessionKey: activeSessionKey,
+    });
+    if (markedClean) {
+      pushUsageCalibrationToWs();
+    }
+
     emit();
     return { ok: true, id };
   }
@@ -1087,6 +1137,7 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
     session?: ClaudeSessionTarget;
     error?: string;
   } {
+    usageCalibration.clearPendingCleanLaunch();
     const sessions = buildClaudeSessions();
     const target = sessions.find((s) => s.sessionKey === sessionKey);
     if (!target) {
@@ -1541,6 +1592,7 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
     messageCount?: number;
     error?: string;
   }> {
+    usageCalibration.clearPendingCleanLaunch();
     const resolved = findClientAndSession(activeSessionKey);
     const client = resolved?.client ?? Array.from(browserClients.values())[0];
     if (!client) {
@@ -2110,6 +2162,7 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
         }
         try {
           ws.send(JSON.stringify({ type: 'remote_request_sync' }));
+          pushUsageCalibrationToWs(ws);
           const cliActive = isCliAutoApproveActive();
           ws.send(
             JSON.stringify({
@@ -2890,6 +2943,12 @@ export function createBridgeServer(config: ServerConfig): BridgeController {
     transferChatToSession,
     switchClaudeAccount,
     setAutoRotateAccount,
+    resetUsageCalibration() {
+      usageCalibration.reset();
+      pushUsageCalibrationToWs();
+      emit();
+      return usageCalibration.getSnapshot();
+    },
     sendRemoteDockAction,
     requestRemoteSync,
     clearRemoteOutgoing() {

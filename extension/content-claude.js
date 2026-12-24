@@ -1669,6 +1669,8 @@
   const USAGE_BAR_HOST_ID = 'ctm-usage-bar-host';
   let currentDockPayload = null;
   let lastUsageBarRenderKey = '';
+  let latestUsageCalibration = null;
+  let lastExtractedUsageData = null;
 
   function formatCompactTokWeb(n) {
     if (!Number.isFinite(n) || n <= 0) return '0';
@@ -1719,13 +1721,23 @@
         ? 3.0
         : 1.0;
 
+    lastExtractedUsageData = data;
     const contextLimit = 200_000;
     const contextPct = Math.min(100, (stats.contextTokens / contextLimit) * 100);
     const weightedTokens = Math.round(stats.cumulativeTokens * modelWeight * effortMult);
+    const cal = latestUsageCalibration && typeof latestUsageCalibration === 'object' ? latestUsageCalibration : null;
+    const quotaLimit =
+      cal && typeof cal.estimatedWeightedLimit === 'number' && cal.estimatedWeightedLimit > 0
+        ? cal.estimatedWeightedLimit
+        : 120_000;
+    const quotaPct = Math.min(100, (weightedTokens / quotaLimit) * 100);
+    const calSamples = cal && typeof cal.sampleCount === 'number' ? cal.sampleCount : 0;
+    const calClean = Boolean(cal && cal.currentConvCleanEligible);
+    const calConfidence = cal && typeof cal.confidence === 'number' ? cal.confidence : 0;
     const rateLimit = data?.rateLimit && data.rateLimit.reached ? data.rateLimit : null;
     const isLight = detectClaudeTheme() === 'light';
 
-    const renderKey = `${isLight ? 'L' : 'D'}|${stats.contextTokens}|${stats.cumulativeTokens}|${stats.totalMessages}|${rawModel}|${effortLabel}|${rateLimit ? rateLimit.resetTime || '1' : '0'}`;
+    const renderKey = `${isLight ? 'L' : 'D'}|${stats.contextTokens}|${stats.cumulativeTokens}|${stats.totalMessages}|${rawModel}|${effortLabel}|${rateLimit ? rateLimit.resetTime || '1' : '0'}|${quotaLimit}|${calSamples}|${calClean ? 1 : 0}`;
     let host = document.getElementById(USAGE_BAR_HOST_ID);
     const alreadyMountedRight =
       host && host.parentElement === anchor.parent && anchor.before.nextSibling === host;
@@ -1747,9 +1759,9 @@
 
     const shadow = host.shadowRoot || host.attachShadow({ mode: 'open' });
     const barColor =
-      rateLimit || contextPct >= 65
+      rateLimit || quotaPct >= 82 || contextPct >= 65
         ? '#ef4444'
-        : contextPct >= 30 || effortMult >= 4
+        : quotaPct >= 55 || contextPct >= 30 || effortMult >= 4
           ? '#eab308'
           : isLight
             ? '#0f766e'
@@ -1769,11 +1781,14 @@
 
     const tooltip = [
       rateLimit ? `⚠ CUOTA ALCANZADA: ${rateLimit.message}` : null,
+      `Cuota estimada (${calSamples > 0 ? `calibrada con ${calSamples} sesión(es) limpia(s) · conf. ${calConfidence}%` : 'base sin muestras reales aún'}): ~${formatCompactTokWeb(weightedTokens)} / ~${formatCompactTokWeb(quotaLimit)} equiv. (${quotaPct.toFixed(1)}%)`,
+      calClean
+        ? '● Sesión nueva iniciada desde la terminal: si alcanza el límite, refinará el estimador automáticamente.'
+        : null,
       `Estimado local sobre texto visible (${stats.humanTurns} tú / ${stats.assistantTurns} Claude)`,
       `Palabras: ${stats.totalWords.toLocaleString('es-ES')} · Caracteres: ${stats.totalChars.toLocaleString('es-ES')} (÷${stats.avgDivisor})`,
       `Contexto: ~${stats.contextTokens.toLocaleString('es-ES')} / 200,000 tokens (${contextPct.toFixed(1)}%)`,
       `Acumulado (re-lectura por turno): ~${stats.cumulativeTokens.toLocaleString('es-ES')} tokens · Peso equiv. (${rawModel}): ~${weightedTokens.toLocaleString('es-ES')}`,
-      'Nota: no incluye razonamiento oculto ni cuota exacta de tu cuenta.',
     ]
       .filter(Boolean)
       .join('\n');
@@ -1814,7 +1829,7 @@
         }
         .ctm-u-fill {
           height: 100%;
-          width: ${rateLimit ? 100 : Math.max(stats.totalMessages > 0 ? 2 : 0, Math.min(100, Number(contextPct.toFixed(1))))}%;
+          width: ${rateLimit ? 100 : Math.max(stats.totalMessages > 0 ? 2 : 0, Math.min(100, Number(quotaPct.toFixed(1))))}%;
           background: ${barColor};
           border-radius: 999px;
           transition: width 0.25s ease, background-color 0.25s ease;
@@ -1836,15 +1851,18 @@
       <div class="ctm-u-row" title="${tooltip.replace(/"/g, '&quot;')}">
         <div class="ctm-u-left">
           <div class="ctm-u-track"><div class="ctm-u-fill"></div></div>
-          <span>Ctx <span class="ctm-u-strong">~${formatCompactTokWeb(stats.contextTokens)}</span> / 200k (${contextPct.toFixed(1)}%)</span>
+          <span>Cuota <span class="ctm-u-strong">${quotaPct.toFixed(0)}%</span>${calSamples > 0 ? ` (cal.${calSamples}×)` : ' (est)'}</span>
+          <span>·</span>
+          <span>Ctx <span class="ctm-u-strong">~${formatCompactTokWeb(stats.contextTokens)}</span>/200k</span>
         </div>
         <div class="ctm-u-right">
+          ${calClean && !rateLimit ? `<span class="ctm-u-pill" style="color:${isLight ? '#0f766e' : '#34d399'}">● cal</span>` : ''}
           <span>Acum <span class="ctm-u-strong">~${formatCompactTokWeb(stats.cumulativeTokens)}</span></span>
           <span>·</span>
           ${
             rateLimit
               ? `<span class="ctm-u-pill">⚠ Cuota agotada${rateLimit.resetTime ? ` · vuelve ${rateLimit.resetTime}` : ''}</span>`
-              : `<span>Próx <span class="ctm-u-strong">~${formatCompactTokWeb(stats.contextTokens)}</span></span><span class="ctm-u-pill">${effortMult >= 4 ? '⚠ ' : ''}${effortLabel} ${effortMult}×</span>`
+              : `<span class="ctm-u-pill">${effortMult >= 4 ? '⚠ ' : ''}${effortLabel} ${effortMult}×</span>`
           }
         </div>
       </div>
@@ -2257,6 +2275,16 @@
           }),
         );
       return true;
+    }
+
+    if (message.type === 'CLAUDE_SET_CALIBRATION') {
+      latestUsageCalibration =
+        message.calibration && typeof message.calibration === 'object' ? message.calibration : null;
+      if (lastExtractedUsageData) {
+        renderNativeUsageBar(lastExtractedUsageData);
+      }
+      sendResponse({ ok: true });
+      return;
     }
 
     if (message.type === 'CLAUDE_LIST_MODELS') {

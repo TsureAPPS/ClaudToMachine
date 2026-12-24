@@ -80,6 +80,7 @@ let cliWsConnecting = false;
 let lastRemotePushKey = '';
 let isScanningRemoteTab = false;
 let cliSessionAutoApprove = false;
+let latestUsageCalibration = null;
 
 // ===========================================================================
 // Persistencia de sesión (sobrevive suspensión del Service Worker en MV3)
@@ -2076,6 +2077,22 @@ async function handleCliWsMessage(rawText) {
       await bootstrapOpenClaudeTabs();
     }
     pushRemoteClaudeStateToCli(true);
+    return;
+  }
+
+  if (msg.type === 'remote_usage_calibration') {
+    if (msg.calibration && typeof msg.calibration === 'object') {
+      latestUsageCalibration = msg.calibration;
+      const targetId = await resolveTargetClaudeTabId(
+        typeof msg.targetTabId === 'number' ? msg.targetTabId : null,
+      );
+      if (targetId !== null) {
+        void CTM.sendMessageToClaudeTab(targetId, {
+          type: 'CLAUDE_SET_CALIBRATION',
+          calibration: latestUsageCalibration,
+        }).catch(() => {});
+      }
+    }
     return;
   }
 

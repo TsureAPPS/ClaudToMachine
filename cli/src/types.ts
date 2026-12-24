@@ -286,6 +286,38 @@ export interface ClaudeUsageEstimate {
   avgDivisor: number;
 }
 
+export interface QuotaCalibrationSample {
+  id: string;
+  recordedAt: string;
+  planBucket: 'free' | 'pro';
+  convKey: string;
+  model: string;
+  effort: string;
+  cumulativeTokens: number;
+  weightedTokens: number;
+  contextTokens: number;
+  humanTurns: number;
+  assistantTurns: number;
+  resetTime: string | null;
+  accountLabel: string;
+}
+
+export interface UsageCalibrationSnapshot {
+  planBucket: 'free' | 'pro';
+  estimatedWeightedLimit: number;
+  priorWeightedLimit: number;
+  sampleCount: number;
+  totalStoredSamples: number;
+  calibrated: boolean;
+  confidence: number;
+  lastSampleWeighted: number | null;
+  minSampleWeighted: number | null;
+  maxSampleWeighted: number | null;
+  currentConvCleanEligible: boolean;
+  currentConvSampleRecorded: boolean;
+  recentSamples: QuotaCalibrationSample[];
+}
+
 export interface RemoteClaudeState {
   connected: boolean;
   claudeReady: boolean;
@@ -385,6 +417,7 @@ export interface BridgeSnapshot {
   savedAccounts: SavedClaudeAccount[];
   autoRotateAccount: boolean;
   autoRotateEvent: AutoRotateStatusInfo | null;
+  usageCalibration: UsageCalibrationSnapshot;
   claudeModels: ClaudeModelsState;
   pendingOutgoing: RemoteOutboxMessage[];
   mcpEnabled: boolean;
